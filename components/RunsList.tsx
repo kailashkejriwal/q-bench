@@ -1,56 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cancelRun, fetchDataset, fetchHostInfo, fetchReports, fetchRun, fetchRuns } from "@/lib/api";
 import type { Dataset, HostInfo, Report, RunStatus, RunView } from "@/lib/types";
-import { formatExpandedDate } from "@/lib/formatDate";
 import { ExcelExportModal } from "./ExcelExportModal";
-import { NutanixBadge, NutanixButton, NutanixCallout } from "@/components/ui/NutanixComponents";
-
-const STATUS_LABEL: Record<RunStatus, string> = {
-  queued: "Queued",
-  preparing: "Preparing",
-  starting_qdrant: "Starting Qdrant",
-  ingesting: "Ingesting",
-  warming_up: "Warming up",
-  benchmarking: "Benchmarking",
-  scoring: "Scoring",
-  completed: "Completed",
-  failed: "Failed",
-  cancelled: "Cancelled",
-};
-
-const STATUS_CLASS: Record<RunStatus, string> = {
-  queued: "status-queued",
-  preparing: "status-downloading",
-  starting_qdrant: "status-downloading",
-  ingesting: "status-downloading",
-  warming_up: "status-verifying",
-  benchmarking: "status-verifying",
-  scoring: "status-verifying",
-  completed: "status-ready",
-  failed: "status-failed",
-  cancelled: "status-interrupted",
-};
+import { RunCard } from "./RunCard";
+import { RunDetailsModal } from "./RunDetailsModal";
+import { sortRuns } from "@/lib/sortRuns";
+import { NutanixButton, NutanixCallout } from "@/components/ui/NutanixComponents";
 
 function isTerminal(s: RunStatus) {
   return s === "completed" || s === "failed" || s === "cancelled";
 }
 function isActiveRun(s: RunStatus) {
   return !isTerminal(s);
-}
-
-function formatTime(iso?: string) {
-  if (!iso) return "—";
-  return formatExpandedDate(iso);
-}
-
-function relativeTime(iso: string) {
-  const diff = Date.now() - new Date(iso).getTime();
-  if (diff < 60_000) return "just now";
-  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}m ago`;
-  if (diff < 86400_000) return `${Math.floor(diff / 3600_000)}h ago`;
-  return formatExpandedDate(iso);
 }
 
 function useDatasetNameMap(runs: RunView[] | null) {
@@ -87,7 +50,6 @@ function useDatasetNameMap(runs: RunView[] | null) {
 export function RunsList() {
   const [runs, setRuns] = useState<RunView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
   const [busyCancel, setBusyCancel] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -96,6 +58,13 @@ export function RunsList() {
     error: null,
     progress: null,
   });
+
+  // Modal state
+  const [detailsRunId, setDetailsRunId] = useState<string | null>(null);
+  const [report, setReport] = useState<Report | null>(null);
+  const [reportErr, setReportErr] = useState<string | null>(null);
+  const detailsTriggerRef = useRef<HTMLElement | null>(null);
+  const detailsButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const load = useCallback(async (showErrors = true) => {
     try {
@@ -121,19 +90,88 @@ export function RunsList() {
     return () => clearInterval(id);
   }, [runs, intervalMs, load]);
 
-  // When an active run's card is expanded, poll its detail for progress
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
+  // Keep latest runs in a ref so polling effects don't recreate on every list update (prevents modal blink).
+  const runsRef = useRef<RunView[] | null>(null);
   useEffect(() => {
-    if (!expanded || !runs?.find((r) => r.runId === expanded && isActiveRun(r.status))) return;
+    runsRef.current = runs;
+  }, [runs]);
+
+  // When modal is open, poll the selected run for live progress. Only re-create when the modal target changes,
+  // not on every background list poll — otherwise the modal content remounts and appears to blink.
+  useEffect(() => {
+    if (!detailsRunId) return;
+    // First check current status from ref; don't start polling if already terminal (avoids needless interval).
+    const initial = runsRef.current?.find((r) => r.runId === detailsRunId);
+    if (initial && isTerminal(initial.status)) return;
     const t = setInterval(async () => {
       try {
-        const detail = await fetchRun(expandedRef.current!);
+        const detail = await fetchRun(detailsRunId);
         setRuns((prev) => (prev ? prev.map((r) => (r.runId === detail.runId ? { ...r, ...detail } : r)) : prev));
+        // If it just became terminal, stop polling and let the report effect handle fetching.
+        if (isTerminal(detail.status)) clearInterval(t);
       } catch {}
     }, 2000);
     return () => clearInterval(t);
-  }, [expanded, runs]);
+  }, [detailsRunId]);
+
+  // Fetch report once when the modal opens (not on every background poll). Clearing report on every
+  // `runs` change caused the modal to flash empty every 2.5–10s.
+  useEffect(() => {
+    if (!detailsRunId) {
+      setReport(null);
+      setReportErr(null);
+      return;
+    }
+    const run = runsRef.current?.find((r) => r.runId === detailsRunId);
+    if (run && run.status !== "completed") {
+      setReport(null);
+      setReportErr(null);
+      return;
+    }
+    let cancelled = false;
+    setReport(null);
+    setReportErr(null);
+    import("@/lib/api").then(({ fetchReport }) =>
+      fetchReport(detailsRunId)
+        .then((r) => {
+          if (!cancelled) setReport(r as Report);
+        })
+        .catch((e: Error) => {
+          if (cancelled) return;
+          // Active/queued runs 404 on /report — not an error, just not ready yet.
+          const msg = e.message ?? "";
+          if (/404|not available|report not available/i.test(msg)) {
+            setReport(null);
+            setReportErr(null);
+          } else {
+            setReportErr(msg);
+          }
+        }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [detailsRunId]);
+
+  // If the run was active when the modal opened and later completes, fetch the report once without
+  // clearing the already-rendered modal content.
+  const selectedRunStatus = runs?.find((r) => r.runId === detailsRunId)?.status ?? null;
+  useEffect(() => {
+    if (!detailsRunId || selectedRunStatus !== "completed" || report) return;
+    let cancelled = false;
+    import("@/lib/api").then(({ fetchReport }) =>
+      fetchReport(detailsRunId)
+        .then((r) => {
+          if (!cancelled) setReport(r as Report);
+        })
+        .catch((e: Error) => {
+          if (!cancelled) setReportErr(e.message);
+        }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRunStatus, detailsRunId, report]);
 
   const onCancel = async (id: string) => {
     setBusyCancel(id);
@@ -150,7 +188,6 @@ export function RunsList() {
   const datasetNames = useDatasetNameMap(runs);
 
   const handleExport = async (ids: string[]) => {
-    // Filter to only completed runs that are actually selected
     const completedIds = ids.filter((id) => runs?.find((r) => r.runId === id)?.status === "completed");
     if (completedIds.length === 0) {
       setExportState({ loading: false, error: "No completed runs selected. Only completed runs can be exported.", progress: null });
@@ -158,9 +195,7 @@ export function RunsList() {
     }
     setExportState({ loading: true, error: null, progress: `Fetching ${completedIds.length} report${completedIds.length === 1 ? "" : "s"}…` });
     try {
-      // Fetch only selected IDs — reuse existing report JSON APIs, no server workbook generation
       const rawReports = (await fetchReports(completedIds)) as Report[];
-      // Validate shape
       if (rawReports.length !== completedIds.length) throw new Error("Failed to fetch all reports.");
       for (const rep of rawReports) {
         if (!rep || typeof (rep as Report).runId !== "string") throw new Error("Invalid report data received.");
@@ -171,11 +206,9 @@ export function RunsList() {
       try {
         hostInfo = await fetchHostInfo();
       } catch {
-        // Host info is best-effort; workbook will show unavailable note
         hostInfo = null;
       }
       setExportState({ loading: true, error: null, progress: `Building workbook for ${rawReports.length} run${rawReports.length === 1 ? "" : "s"}…` });
-      // Lazy import XLSX generation to keep modal responsive; use browser-only generation
       const { buildWorkbook, workbookToArrayBuffer, generateFilename } = await import("@/lib/excel");
       const wb = buildWorkbook({ reports: rawReports as Report[], hostInfo });
       const buffer = workbookToArrayBuffer(wb);
@@ -191,7 +224,6 @@ export function RunsList() {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
       setExportState({ loading: false, error: null, progress: `Downloaded ${filename}` });
-      // Keep modal open briefly to show success, then close
       setTimeout(() => {
         setShowExport(false);
         setExportState({ loading: false, error: null, progress: null });
@@ -200,6 +232,11 @@ export function RunsList() {
       setExportState({ loading: false, error: (e as Error).message, progress: null });
     }
   };
+
+  const sortedRuns = useMemo(() => (runs ? sortRuns(runs) : []), [runs]);
+  const activeCount = runs ? runs.filter((r) => isActiveRun(r.status)).length : 0;
+  const completedCount = runs ? runs.filter((r) => r.status === "completed").length : 0;
+  const selectedRun = detailsRunId ? sortedRuns.find((r) => r.runId === detailsRunId) ?? null : null;
 
   if (error) {
     return (
@@ -232,8 +269,11 @@ export function RunsList() {
     );
   }
 
-  const activeCount = runs.filter((r) => isActiveRun(r.status)).length;
-  const completedCount = runs.filter((r) => r.status === "completed").length;
+  const openDetails = (runId: string) => {
+    detailsTriggerRef.current = detailsButtonRefs.current[runId] ?? null;
+    setDetailsRunId(runId);
+  };
+  const closeDetails = () => setDetailsRunId(null);
 
   return (
     <div className="stack">
@@ -256,89 +296,55 @@ export function RunsList() {
       </div>
       {completedCount === 0 && <p className="help">Export requires at least one completed run. Run a benchmark to completion to enable Excel export.</p>}
 
-      <div className="runs-list" role="list">
-        {runs.map((run) => {
-          const term = isTerminal(run.status);
-          const pct = run.progress && run.progress.total > 0 ? Math.round((run.progress.done / run.progress.total) * 100) : null;
+      <div className="runs-grid" role="list" data-testid="runs-grid">
+        {sortedRuns.map((run) => {
           const datasetLabel = run.datasetId ? datasetNames[run.datasetId] ?? run.datasetId : null;
-          const copyId = async () => {
-            try {
-              await navigator.clipboard.writeText(run.runId);
-            } catch {}
-          };
           return (
-            <div key={run.runId} className="run-card" role="listitem">
-              <div className="run-head">
-                <code className="run-id" title={run.runId} style={{ wordBreak: "break-all", overflowWrap: "anywhere" }}>
-                  {run.runId}
-                </code>
-                <NutanixButton variant="ghost" size="sm" onClick={copyId} aria-label="Copy run ID" title={run.runId}>
-                  Copy
-                </NutanixButton>
-                <NutanixBadge variant={run.status === "completed" ? "success" : run.status === "failed" || run.status === "cancelled" ? "danger" : "info"} className={STATUS_CLASS[run.status] ?? ""}>{STATUS_LABEL[run.status] ?? run.status}</NutanixBadge>
-                <span className="option-meta" title={run.createdAt}>{relativeTime(run.createdAt)}</span>
-                <span className="spacer" />
-                <button
-                  type="button"
-                  className="link-button"
-                  onClick={() => setExpanded((e) => (e === run.runId ? null : run.runId))}
-                  aria-expanded={expanded === run.runId}
-                >
-                  {expanded === run.runId ? "Hide" : "Details"}
-                </button>
-                {!term && (
-                  <NutanixButton
-                    variant="secondary"
-                    size="sm"
-                    disabled={busyCancel === run.runId}
-                    onClick={() => onCancel(run.runId)}
-                  >
-                    {busyCancel === run.runId ? "Cancelling…" : "Cancel"}
-                  </NutanixButton>
-                )}
-              </div>
-
-              {datasetLabel && (
-                <div className="run-dataset">
-                  <span className="help" style={{ fontWeight: 600 }}>Dataset:</span> <span className="run-dataset-name" title={run.datasetId}>{datasetLabel}</span>
-                  {run.datasetId && datasetLabel !== run.datasetId && <span className="option-meta"> ({run.datasetId})</span>}
-                </div>
-              )}
-
-              <div className="run-meta">
-                <span className="option-meta" title={run.createdAt}>Created {formatTime(run.createdAt)}</span>
-                {run.startedAt && <span className="option-meta" title={run.startedAt}>Started {formatTime(run.startedAt)}</span>}
-                {run.finishedAt && <span className="option-meta" title={run.finishedAt}>Finished {formatTime(run.finishedAt)}</span>}
-                {run.error && !term && <span className="error-text">{run.error}</span>}
-              </div>
-
-              {run.progress && (
-                <div className="dataset-progress" aria-label={`Progress: ${run.progress.stage}`}>
-                  <span className="help">
-                    {run.progress.stage} — {run.progress.done} / {run.progress.total}
-                    {pct !== null ? ` (${pct}%)` : ""}
-                  </span>
-                  {pct !== null && <progress value={pct} max={100} />}
-                </div>
-              )}
-
-              {run.error && term && <p className="error-text" role="alert">{run.error}</p>}
-
-              {expanded === run.runId && (
-                <RunDetail run={run} datasetLabel={datasetLabel} onRefresh={async () => {
-                  try {
-                    const d = await fetchRun(run.runId);
-                    setRuns((prev) => (prev ? prev.map((r) => (r.runId === d.runId ? { ...r, ...d } : r)) : prev));
-                  } catch {}
-                }} />
-              )}
-            </div>
+            <RunCard
+              key={run.runId}
+              run={run}
+              datasetLabel={datasetLabel}
+              onDetails={() => openDetails(run.runId)}
+              onCancel={onCancel}
+              busyCancel={busyCancel}
+              detailsBtnRef={(el) => {
+                detailsButtonRefs.current[run.runId] = el;
+              }}
+            />
           );
         })}
       </div>
+
+      {selectedRun && (
+        <RunDetailsModal
+          run={selectedRun}
+          datasetLabel={selectedRun.datasetId ? datasetNames[selectedRun.datasetId] ?? selectedRun.datasetId : null}
+          report={report}
+          reportErr={reportErr}
+          onClose={closeDetails}
+          onRefresh={async () => {
+            try {
+              const d = await fetchRun(selectedRun.runId);
+              setRuns((prev) => (prev ? prev.map((r) => (r.runId === d.runId ? { ...r, ...d } : r)) : prev));
+              if (d.status === "completed") {
+                const { fetchReport } = await import("@/lib/api");
+                try {
+                  const rep = (await fetchReport(d.runId)) as Report;
+                  setReport(rep);
+                  setReportErr(null);
+                } catch (e) {
+                  setReportErr((e as Error).message);
+                }
+              }
+            } catch {}
+          }}
+          triggerRef={detailsTriggerRef}
+        />
+      )}
+
       {showExport && (
         <ExcelExportModal
-          runs={runs}
+          runs={sortedRuns}
           selectedIds={selectedIds}
           onSelectionChange={setSelectedIds}
           onClose={() => {
@@ -351,69 +357,6 @@ export function RunsList() {
           exportState={exportState}
         />
       )}
-    </div>
-  );
-}
-
-function RunDetail({ run, datasetLabel, onRefresh }: { run: RunView; datasetLabel?: string | null; onRefresh: () => void }) {
-  const [report, setReport] = useState<string | null>(null);
-  const [reportErr, setReportErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (run.status !== "completed") return;
-    let cancelled = false;
-    import("@/lib/api").then(({ fetchReport }) =>
-      fetchReport(run.runId)
-        .then((r) => !cancelled &&       setReport(JSON.stringify(r, null, 2)))
-        .catch((e: Error) => !cancelled && setReportErr(e.message)),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [run.runId, run.status]);
-
-  return (
-    <div className="run-detail">
-      <dl className="details">
-        <dt>Run ID</dt>
-        <dd>
-          <code style={{ wordBreak: "break-all", overflowWrap: "anywhere" }}>{run.runId}</code>
-        </dd>
-        {datasetLabel && (
-          <>
-            <dt>Dataset</dt>
-            <dd title={run.datasetId}>{datasetLabel} {run.datasetId && datasetLabel !== run.datasetId ? `(${run.datasetId})` : ""}</dd>
-          </>
-        )}
-        <dt>Status</dt>
-        <dd>{run.status}</dd>
-        {run.progress && (
-          <>
-            <dt>Stage</dt>
-            <dd>
-              {run.progress.stage} {run.progress.done}/{run.progress.total}
-            </dd>
-          </>
-        )}
-        {run.error && (
-          <>
-            <dt>Error</dt>
-            <dd>{run.error}</dd>
-          </>
-        )}
-      </dl>
-      <div className="actions" style={{ borderTop: "none", marginTop: 12, paddingTop: 0 }}>
-        <NutanixButton variant="secondary" onClick={onRefresh}>
-          Refresh
-        </NutanixButton>
-        {run.status === "completed" && report && (
-          <details className="advanced" style={{ flex: 1 }}>
-            <summary>Report</summary>
-            <pre className="code-block">{report}</pre>
-          </details>
-        )}
-        {reportErr && <p className="error-text">{reportErr}</p>}
-      </div>
     </div>
   );
 }

@@ -630,8 +630,10 @@ export function ChatPanel({ onConfigureManually: _onConfigureManually }: { onCon
               </p>
             ) : (
               <div key={m.id} className={`chat-message chat-${m.role}`}>
-                <NutanixBadge variant={m.role === "user" ? "info" : "default"}>{m.role === "user" ? "You" : "Assistant"}</NutanixBadge>
-                {m.activities && m.activities.length > 0 && <ActivityList activities={m.activities} />}
+                <div className="chat-message-header">
+                  <NutanixBadge variant={m.role === "user" ? "info" : "default"}>{m.role === "user" ? "You" : "Assistant"}</NutanixBadge>
+                  {m.activities && m.activities.length > 0 && <ActivityList activities={m.activities} />}
+                </div>
                 <div className="chat-message-content">
                   {m.role === "user" ? (
                     <p className="chat-user-text">{m.content}</p>
@@ -647,7 +649,9 @@ export function ChatPanel({ onConfigureManually: _onConfigureManually }: { onCon
         )}
         {pending && (
           <div className="chat-message chat-assistant" role="status">
-            <NutanixBadge variant="default">Assistant</NutanixBadge>
+            <div className="chat-message-header">
+              <NutanixBadge variant="default">Assistant</NutanixBadge>
+            </div>
             <div className="chat-message-content">
               <span className="spinner" aria-hidden="true" /> Thinking…
             </div>
