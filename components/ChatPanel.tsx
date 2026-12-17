@@ -649,10 +649,7 @@ export function ChatPanel({ onConfigureManually: _onConfigureManually }: { onCon
           <div className="chat-message chat-assistant" role="status">
             <NutanixBadge variant="default">Assistant</NutanixBadge>
             <div className="chat-message-content">
-              <span className="spinner" aria-hidden="true" /> Thinking… (the assistant may look up the catalog before answering)
-              <NutanixButton variant="ghost" size="sm" onClick={() => pending.controller.abort()}>
-                Cancel
-              </NutanixButton>
+              <span className="spinner" aria-hidden="true" /> Thinking…
             </div>
           </div>
         )}
