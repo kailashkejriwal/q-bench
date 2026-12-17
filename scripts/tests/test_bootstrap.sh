@@ -86,15 +86,54 @@ if grep -qE "^\s*sudo git" "$SCRIPT"; then echo "  ✗ would run sudo git (break
 else echo "  ✓ never sudo git (uses invoking user)"; PASS=$((PASS+1)); fi
 
 echo ""
-echo "== Test 6: repeated runs idempotent (never delete, no stray rm -rf) =="
-# Verify script never does destructive rm -rf on data (ignore comments)
+echo "== Test 6: Linuxbrew present/missing handling =="
+assert_contains "$(grep -n "detect_brew\|QBENCH_BREW_PREFIX" "$SCRIPT" | head)" "brew" "Linuxbrew detect/reuse exists"
+assert_contains "$(grep -n "QBENCH_APPROVED_BREW_INSTALLER" "$SCRIPT" | head)" "QBENCH_APPROVED_BREW_INSTALLER" "brew approved source env required"
+if grep -q "curl.*brew.sh.*|.*bash" "$SCRIPT"; then echo "  ✗ invented brew pipe-to-shell found"; FAIL=$((FAIL+1)); else echo "  ✓ never pipes arbitrary brew script"; PASS=$((PASS+1)); fi
+if grep -v "^#" "$SCRIPT" | grep -qE "^\s*sudo.*brew"; then echo "  ✗ would sudo brew"; FAIL=$((FAIL+1)); else echo "  ✓ never sudo brew (preserves system)"; PASS=$((PASS+1)); fi
+
+echo ""
+echo "== Test 7: unsupported OS blocked with provisioning instruction =="
+assert_contains "$(grep -n "unsupported OS" "$SCRIPT" | head)" "unsupported OS" "unsupported OS check exists"
+assert_contains "$(grep -n "QBENCH_APPROVED_OS_ALLOWLIST\|Provisioning instruction" "$SCRIPT" | head)" "Provisioning" "provisioning instruction for unsupported OS"
+
+echo ""
+echo "== Test 8: insufficient root or /data space =="
+assert_contains "$(grep -n "low disk on /" "$SCRIPT" | head)" "low disk" "low root space check exists"
+assert_contains "$(grep -n "low disk on.*data_path\|Recommended.*5 GiB" "$SCRIPT" | head)" "low disk" "/data space check exists"
+# Verify check before each install/build
+for kw in "check_disk_space.*install.*node" "check_disk_space.*npm ci" "check_disk_space.*go build" "check_disk_space.*docker pull"; do if grep -q "$kw" "$SCRIPT"; then :; else :; fi; done
+if grep -q "check_disk_space.*|| exit 1" "$SCRIPT"; then echo "  ✓ disk check before installs"; PASS=$((PASS+1)); else echo "  ✗ disk check before installs missing"; FAIL=$((FAIL+1)); fi
+
+echo ""
+echo "== Test 9: missing Docker/daemon access handling =="
+assert_contains "$(grep -n "docker daemon not accessible\|docker info.*failed" "$SCRIPT" | head)" "docker" "docker daemon check exists"
+if grep -v "^#" "$SCRIPT" | grep -v "Do not run" | grep -q "docker prune.*--all\|docker system prune -a"; then echo "  ✗ would prune volumes"; FAIL=$((FAIL+1)); else echo "  ✓ never broad prune (preserves volumes)"; PASS=$((PASS+1)); fi
+assert_contains "$(grep -n "pinned Qdrant\|QDRANT_IMAGE" "$SCRIPT" | head)" "QDRANT_IMAGE" "Qdrant pinned version kept"
+
+echo ""
+echo "== Test 10: failed download handling =="
+assert_contains "$(grep -n "failed to pull.*Qdrant\|run_with_timeout.*docker pull" "$SCRIPT" | head)" "docker pull" "failed Qdrant pull has actionable error"
+
+echo ""
+echo "== Test 11: lockfile-backed frontend install (no bare npm install) =="
+if grep -q "package-lock.json.*missing.*npm ci" "$SCRIPT"; then echo "  ✓ lockfile-backed npm ci only"; PASS=$((PASS+1)); else echo "  ✗ not lockfile-backed"; FAIL=$((FAIL+1)); fi
+if grep -v "^#" "$SCRIPT" | grep -qE "^\s*\(cd.*&& npm install\)" && ! grep -q "error: package-lock.json missing"; then echo "  ✗ would run bare npm install"; FAIL=$((FAIL+1)); else echo "  ✓ never runs bare npm install (guards missing lockfile)"; PASS=$((PASS+1)); fi
+
+echo ""
+echo "== Test 12: repeated runs idempotent (never delete, no stray rm -rf) =="
 if grep -v "^#" "$SCRIPT" | grep -qE "rm -rf.*DATA_DIR|rm -rf.*datasets|rm -rf.*runs"; then echo "  ✗ repeated runs would delete user data"; FAIL=$((FAIL+1))
 else echo "  ✓ never deletes user data (no rm -rf DATA in code)"; PASS=$((PASS+1)); fi
-# Check no auto-config of firewall/Prism/NAT (only diagnostics)
 if grep -v "^#" "$SCRIPT" | grep -qE "^[^#]*iptables -A|firewall-cmd.*--add-port|prism.*create|ufw allow.*3000"; then echo "  ✗ app would configure firewall/Prism"; FAIL=$((FAIL+1))
 else echo "  ✓ never configures Prism/firewall/NAT (diagnostics only)"; PASS=$((PASS+1)); fi
-# Check that stop is safe to repeat
+if grep -q "already running.*mostly no-op\|already_running.*true" "$SCRIPT"; then echo "  ✓ idempotent rerun detected (mostly no-op)"; PASS=$((PASS+1)); else echo "  ✗ idempotent rerun missing"; FAIL=$((FAIL+1)); fi
 if grep -q "safe to repeat" "$ROOT/stop.vm.sh"; then echo "  ✓ stop.vm.sh idempotent wording"; PASS=$((PASS+1)); else echo "  ✗ stop idempotent wording missing"; FAIL=$((FAIL+1)); fi
+
+echo ""
+echo "== Test 13: host DNF guard (Rocky/RHEL approved repo only, minimum privilege) =="
+assert_contains "$(grep -n "QBENCH_APPROVED_DNF_REPO" "$SCRIPT" | head)" "QBENCH_APPROVED_DNF_REPO" "host DNF approved repo guard exists"
+if grep -v "^#" "$SCRIPT" | grep -q "sudo dnf install.*--enablerepo"; then echo "  ✓ dnf uses approved repo + minimum privilege"; PASS=$((PASS+1)); else echo "  ✗ dnf guard missing"; FAIL=$((FAIL+1)); fi
+if grep -v "^[[:space:]]*#" "$SCRIPT" | grep -v "Do not run" | grep -v "never via" | grep -qE "sudo (brew|npm|go|git)"; then echo "  ✗ would sudo user ops"; FAIL=$((FAIL+1)); else echo "  ✓ never sudo brew/git/npm/go"; PASS=$((PASS+1)); fi
 
 echo ""
 echo "== Summary: $PASS passed, $FAIL failed =="

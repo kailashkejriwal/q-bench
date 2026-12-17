@@ -258,6 +258,148 @@ EOF
   fi
 }
 
+# ---- Helpers: Linuxbrew (reuse /data/linuxbrew, never invent URL, never sudo) ----
+detect_brew() {
+  # Reuse existing prefixes: QBENCH_BREW_PREFIX, /data/linuxbrew, /home/linuxbrew/.linuxbrew, $HOMEBREW_PREFIX
+  local candidates=()
+  if [[ -n "${HOMEBREW_PREFIX:-}" && -x "$HOMEBREW_PREFIX/bin/brew" ]]; then echo "$HOMEBREW_PREFIX/bin/brew"; return 0; fi
+  if [[ -n "${QBENCH_BREW_PREFIX:-}" && -x "$QBENCH_BREW_PREFIX/bin/brew" ]]; then echo "$QBENCH_BREW_PREFIX/bin/brew"; return 0; fi
+  for p in "/data/linuxbrew" "/home/linuxbrew/.linuxbrew" "/opt/homebrew" "/usr/local/Homebrew"; do
+    if [[ -x "$p/bin/brew" ]]; then echo "$p/bin/brew"; return 0; fi
+  done
+  if command -v brew >/dev/null 2>&1; then command -v brew; return 0; fi
+  return 1
+}
+bootstrap_brew_if_needed() {
+  local brew_bin
+  if brew_bin="$(detect_brew)"; then
+    echo "Linuxbrew: found $brew_bin (reusing existing prefix, not reinstalling)"
+    # Prefer /data for cache if /data exists
+    if [[ -d "/data" ]]; then
+      export HOMEBREW_CACHE="${HOMEBREW_CACHE:-/data/.brew-cache}"
+      mkdir -p "$HOMEBREW_CACHE" 2>/dev/null || true
+    fi
+    eval "$("$brew_bin" shellenv)" 2>/dev/null || true
+    return 0
+  fi
+  local approved="${QBENCH_APPROVED_BREW_INSTALLER:-}"
+  if [[ -z "$approved" ]]; then
+    cat >&2 <<EOF
+Blocker: Linuxbrew not found and no Nutanix-approved installer source is configured (QBENCH_APPROVED_BREW_INSTALLER is unset).
+Required versions: Node >=$REPO_NODE_MIN (rec $REPO_NODE_RECOMMENDED), Go >=$REPO_GO_MIN from $ROOT/backend/go.mod and docs/VM_APPROVED_RUNTIMES.md.
+Do not invent an installer URL or pipe arbitrary download into shell.
+Safe next step:
+  1) Ask Nutanix infra for the approved Linuxbrew bootstrap tarball/script for $OS_ID $OS_VERSION $ARCH (internal source, not public brew.sh).
+  2) Set QBENCH_APPROVED_BREW_INSTALLER=/path/to/approved-brew-installer and re-run with --install (installs to QBENCH_BREW_PREFIX=/data/linuxbrew, never via sudo).
+  3) Or install Linuxbrew manually from approved internal source and ensure "brew --version" works, then re-run --dry-run.
+See docs/VM_APPROVED_RUNTIMES.md. If approved source unknown, report blocker, do not guess.
+EOF
+    return 2
+  fi
+  if [[ "$ALLOW_INSTALL" != "true" ]]; then
+    cat >&2 <<EOF
+Approved Linuxbrew source is set (QBENCH_APPROVED_BREW_INSTALLER=$approved) but --install not given — no privileged changes without explicit request.
+Next step: re-run with ./start.vm.sh --install to bootstrap Linuxbrew to QBENCH_BREW_PREFIX=/data/linuxbrew (as invoking user, never sudo).
+EOF
+    return 2
+  fi
+  # Check disk before bootstrap
+  check_disk_space || return 1
+  local prefix="${QBENCH_BREW_PREFIX:-/data/linuxbrew}"
+  if [[ ! -w "$(dirname "$prefix")" && ! -d "$prefix" ]]; then
+    # Prefer /data but fallback if not writable
+    if has_writable_dir "/data"; then prefix="/data/linuxbrew"
+    elif has_writable_dir "$HOME"; then prefix="$HOME/.linuxbrew"
+    else echo "error: cannot create brew prefix $prefix (parent not writable). Set QBENCH_BREW_PREFIX to writable path (prefer /data)." >&2; return 1; fi
+  fi
+  echo "Bootstrapping Linuxbrew from approved source $approved to $prefix (as invoking user, never sudo, prefer /data) ..."
+  if [[ -f "$approved" ]]; then
+    mkdir -p "$prefix" 2>/dev/null || { echo "error: cannot create $prefix" >&2; return 1; }
+    # Approved source is expected to be a tarball of the brew prefix or an installer script that accepts --prefix
+    if [[ "$approved" == *.tar.gz || "$approved" == *.tar.xz || "$approved" == *.tgz ]]; then
+      tar -xzf "$approved" -C "$prefix" --strip-components=1 2>&1 || tar -xJf "$approved" -C "$prefix" --strip-components=1 2>&1 || return 1
+    else
+      # Installer script: run with --prefix, never piped via curl|sh, as invoking user
+      bash "$approved" --prefix="$prefix" 2>&1 || return 1
+    fi
+    export HOMEBREW_PREFIX="$prefix"
+    export PATH="$prefix/bin:$PATH"
+    export HOMEBREW_CACHE="${HOMEBREW_CACHE:-/data/.brew-cache}"
+    mkdir -p "$HOMEBREW_CACHE" 2>/dev/null || true
+    eval "$("$prefix/bin/brew" shellenv)" 2>/dev/null || true
+    echo "Linuxbrew bootstrapped to $prefix from $approved (source: Nutanix-approved internal). Verify with brew --version."
+    return 0
+  else
+    cat >&2 <<EOF
+Blocker: approved Linuxbrew source QBENCH_APPROVED_BREW_INSTALLER=$approved is not a local file and no verified artifactory fetch is configured.
+Do not pipe arbitrary download. Provide a local approved tarball/script path and re-run with --install.
+EOF
+    return 2
+  fi
+}
+brew_install_formula_if_needed() {
+  local formula="$1" tap="${2:-}"
+  local brew_bin
+  brew_bin="$(detect_brew)" || return 0
+  if "$brew_bin" list "$formula" >/dev/null 2>&1; then echo "brew $formula already installed"; return 0; fi
+  # Derive version check: for node@20, go
+  echo "brew install $formula from approved tap ${tap:-default} (as invoking user, never sudo) ..."
+  check_disk_space || return 1
+  if [[ -n "$tap" ]]; then
+    if ! "$brew_bin" tap | grep -q "$tap"; then
+      local approved_tap="${QBENCH_APPROVED_BREW_TAP:-}"
+      if [[ -z "$approved_tap" && "$tap" != "homebrew/core" ]]; then
+        echo "warning: tap $tap not approved and QBENCH_APPROVED_BREW_TAP unset — using approved internal artifact tarball instead; not adding unapproved tap." >&2
+        return 1
+      fi
+      "$brew_bin" tap "$tap" 2>&1 || return 1
+    fi
+  fi
+  run_with_timeout 300 "$brew_bin" install "$formula" 2>&1 || return 1
+  echo "brew $formula installed (source: approved Linuxbrew)."
+  return 0
+}
+
+# ---- Helpers: host DNF (Rocky/RHEL approved repo only, minimum privilege) ----
+ensure_host_pkg_if_missing() {
+  local pkg="$1" bin="$2"
+  if command -v "$bin" >/dev/null 2>&1; then return 0; fi
+  # Only on Rocky/RHEL with dnf, and only with explicitly approved repo
+  if [[ "$OS_ID" != "rocky" && "$OS_ID" != "rhel" && "$OS_ID" != "almalinux" ]]; then
+    echo "error: host package $pkg missing (provides $bin) but OS $OS_ID is not Rocky/RHEL — no approved dnf path for this image. Install $pkg from approved source for $OS_ID manually (see docs/VM_APPROVED_RUNTIMES.md)." >&2
+    return 1
+  fi
+  local repo="${QBENCH_APPROVED_DNF_REPO:-}"
+  if [[ -z "$repo" ]]; then
+    cat >&2 <<EOF
+Blocker: host package $pkg missing and no approved Rocky/RHEL DNF repo is configured (QBENCH_APPROVED_DNF_REPO is unset).
+This repo requires $bin for $pkg on $OS_ID $OS_VERSION.
+Do not add unapproved public repositories.
+Safe next step:
+  1) Ask Nutanix infra for the approved DNF repo name containing $pkg for $OS_ID $OS_VERSION (internal mirror, not public).
+  2) Set QBENCH_APPROVED_DNF_REPO=<approved-repo> and re-run with --install (will run: sudo dnf install --enablerepo=<approved-repo> $pkg with minimum privilege), or install manually: sudo dnf install --enablerepo=<approved-repo> $pkg and re-run --dry-run.
+See docs/VM_APPROVED_RUNTIMES.md.
+EOF
+    return 2
+  fi
+  if [[ "$ALLOW_INSTALL" != "true" ]]; then
+    cat >&2 <<EOF
+Approved DNF repo for host package $pkg is set (QBENCH_APPROVED_DNF_REPO=$repo) but --install not given — no host changes without explicit request.
+Next step: re-run with ./start.vm.sh --install to run: sudo dnf install --enablerepo=$repo $pkg (minimum privilege), or install manually.
+EOF
+    return 2
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    echo "error: sudo not available to install host package $pkg via dnf; install manually: dnf install --enablerepo=$repo $pkg (as privileged user)." >&2
+    return 1
+  fi
+  echo "Installing host package $pkg via approved DNF repo $repo (minimum privilege: sudo dnf --enablerepo=$repo) ..."
+  check_disk_space || return 1
+  sudo dnf install -y --enablerepo="$repo" "$pkg" 2>&1 || return 1
+  echo "Host package $pkg installed from $repo."
+  return 0
+}
+
 # ---- 1. OS / arch / permissions check (FR-2.1) ----
 echo "== Q-Bench VM preflight =="
 OS_ID="unknown"
@@ -286,6 +428,39 @@ if [[ "$OS_ID" == "unknown" ]]; then
   echo "warning: cannot determine OS ID from /etc/os-release; continuing with generic Linux checks. Provide approved Nutanix image to finalize." >&2
 else
   echo "note: approved Nutanix Linux VM image check: detected $OS_ID $OS_VERSION. If this is not the approved image, stop and verify prerequisites before installing dependencies." >&2
+fi
+# ---- 1. OS allowlist: accept only explicitly documented Nutanix VM images (docs/VM_APPROVED_RUNTIMES.md) ----
+# Derive from docs/VM_APPROVED_RUNTIMES.md table: rocky|rhel 9.4 (and 9.x compat), arch x86_64. Override via QBENCH_APPROVED_IMAGE_ID or QBENCH_APPROVED_OS_ALLOWLIST.
+QBENCH_APPROVED_OS_ALLOWLIST="${QBENCH_APPROVED_OS_ALLOWLIST:-rocky:9.4,rhel:9.4,rocky:9,rhel:9}"
+ARCH="$(uname -m)"
+SUPPORTED=false
+IFS=',' read -ra ALLOWLIST <<< "$QBENCH_APPROVED_OS_ALLOWLIST"
+for entry in "${ALLOWLIST[@]}"; do
+  e_id="${entry%%:*}"
+  e_ver="${entry##*:}"
+  # Allow major match: "rocky:9" matches "rocky 9.4"; "rocky:9.4" requires exact prefix
+  if [[ "$OS_ID" == "$e_id" && "$OS_VERSION" == "$e_ver"* ]]; then SUPPORTED=true; break; fi
+  if [[ "$OS_ID" == "$e_id" && "$e_ver" == "*" ]]; then SUPPORTED=true; break; fi
+done
+# Also accept explicit QBENCH_APPROVED_IMAGE_ID if set and matches current OS (owner-provided override)
+if [[ -n "${QBENCH_APPROVED_IMAGE_ID:-}" ]]; then
+  echo "note: QBENCH_APPROVED_IMAGE_ID=$QBENCH_APPROVED_IMAGE_ID (explicit override, checking only OS as documented)." >&2
+  # Do not bypass arch check
+  if [[ "$ARCH" != "x86_64" && "$ARCH" != "aarch64" ]]; then echo "warning: arch $ARCH not in documented list (x86_64 expected for Nutanix VM image)." >&2; fi
+else
+  if [[ "$SUPPORTED" != "true" ]]; then
+    cat >&2 <<EOF
+error: unsupported OS: $OS_ID $OS_VERSION arch $ARCH — not in approved Nutanix VM image list ($QBENCH_APPROVED_OS_ALLOWLIST).
+Provisioning instruction: provision a VM from the Nutanix image catalog using one of the supported IDs in docs/VM_APPROVED_RUNTIMES.md (e.g., nutanix-rocky-9.4-x86_64-2026.2 or nutanix-rhel-9.4-x86_64-2026.2).
+Do not install or replace Linux; provision the correct image and re-run ./start.vm.sh.
+If your org uses a different approved build, set QBENCH_APPROVED_IMAGE_ID and QBENCH_APPROVED_OS_ALLOWLIST to the documented values and retry.
+See docs/VM_APPROVED_RUNTIMES.md for exact source configuration.
+EOF
+    exit 1
+  fi
+  if [[ "$ARCH" != "x86_64" ]]; then
+    echo "warning: arch $ARCH detected — supported Nutanix VM images are x86_64; proceeding but verify with infra if $ARCH is intentional." >&2
+  fi
 fi
 # Additional known-good marker: /data is expected on approved Nutanix VM image (if missing, warn not fail)
 if [[ ! -d "/data" ]]; then
@@ -317,25 +492,44 @@ for p in "/" "${QBENCH_DATA_DIR:-/var/lib/qbench}" "${TMPDIR:-/tmp}"; do
   if [[ -d "$p" ]]; then kb_available "$p" >/dev/null 2>&1 || true; fi
 done
 
-# ---- 2. Tool checks (FR-2.2) with approved-installer guard ----
-echo "Checking required tools..."
-MISSING=()
-for cmd in git curl; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then MISSING+=("$cmd"); fi
+# ---- 2. Host prerequisites (Rocky/RHEL approved repo only, minimum privilege) ----
+echo "Checking host prerequisites (approved Rocky/RHEL dnf only, never via guess)..."
+for pair in "git:git" "curl:curl" "tar:tar" "xz:xz"; do
+  pkg="${pair%%:*}" bin="${pair##*:}"
+  ensure_host_pkg_if_missing "$pkg" "$bin" || exit $?
 done
-if ((${#MISSING[@]})); then
-  echo "error: missing required tools: ${MISSING[*]}" >&2
-  echo "Install from approved package sources for the supported Nutanix image only. On unsupported OS/version, do not guess a package manager — follow docs/VM_APPROVED_RUNTIMES.md." >&2
-  exit 1
-fi
-# port-inspection utility: ss (preferred), netstat, lsof, fuser
+# port-inspection utility: try each, install only via approved repo if missing
 if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1 && ! command -v fuser >/dev/null 2>&1; then
-  echo "error: missing port tool: need ss|netstat|lsof|fuser (any one for port checks)" >&2
-  echo "Install from approved source for Nutanix image (iproute2 or lsof via approved repo). Not guessing." >&2
-  exit 1
+  # Prefer iproute (ss) on Rocky
+  ensure_host_pkg_if_missing "iproute" "ss" || ensure_host_pkg_if_missing "lsof" "lsof" || {
+    echo "error: port tool missing (ss|netstat|lsof|fuser) and no approved dnf repo configured." >&2
+    echo "Manual recovery: sudo dnf install --enablerepo=\$QBENCH_APPROVED_DNF_REPO iproute or lsof, or set QBENCH_APPROVED_DNF_REPO and re-run with --install." >&2
+    exit 1
+  }
 fi
 
-# Node / npm / Go version checks with approved-installer fallback (no system replace, no unapproved repos)
+# ---- 2a. Linuxbrew: detect/reuse prefix, bootstrap only from approved source ----
+echo "Checking Linuxbrew (prefer /data/linuxbrew, preserve system runtimes, never sudo)..."
+# Prefer /data for brew prefix/cache if not already configured
+if [[ -z "${HOMEBREW_PREFIX:-}" && -z "${QBENCH_BREW_PREFIX:-}" && -d "/data" ]] && has_writable_dir "/data"; then
+  export QBENCH_BREW_PREFIX="${QBENCH_BREW_PREFIX:-/data/linuxbrew}"
+  export HOMEBREW_CACHE="${HOMEBREW_CACHE:-/data/.brew-cache}"
+  mkdir -p "$HOMEBREW_CACHE" 2>/dev/null || true
+  echo "Preferring Linuxbrew prefix $QBENCH_BREW_PREFIX and cache $HOMEBREW_CACHE on /data"
+fi
+bootstrap_brew_if_needed || exit $?
+# Ensure brew caches also prefer /data
+if [[ -d "/data" && -n "${HOMEBREW_PREFIX:-}" ]]; then
+  export HOMEBREW_CACHE="${HOMEBREW_CACHE:-/data/.brew-cache}"
+  export HOMEBREW_TEMP="${HOMEBREW_TEMP:-/data/tmp}"
+  mkdir -p "$HOMEBREW_CACHE" "$HOMEBREW_TEMP" 2>/dev/null || true
+fi
+
+# ---- 2b. Node / npm / Go version checks — derive from repo, use brew or approved artifact, no bare npm install ----
+echo "Checking Node/Go against repo lockfiles (preserve system runtimes, no sudo)..."
+LOCK_NODE_VER="$(grep -E '"node":' "$ROOT/package.json" 2>/dev/null | head || true)"
+REPO_NPM_LOCK_VER="$(grep -E '"lockfileVersion"' "$ROOT/package-lock.json" 2>/dev/null | head || true)"
+echo "Repo lockfiles: node deps next@$REPO_NODE_MIN (rec $REPO_NODE_RECOMMENDED), go $REPO_GO_MIN, lockfile $REPO_NPM_LOCK_VER"
 NODE_VER="missing"
 if command -v node >/dev/null 2>&1; then NODE_VER="$(node -v | sed 's/^v//' || echo "missing")"; fi
 NPM_VER="missing"
@@ -344,44 +538,75 @@ GO_VER_STR="missing"
 if command -v go >/dev/null 2>&1; then GO_VER_STR="$(go version | grep -oE 'go1\.[0-9]+\.[0-9]+' | sed 's/go//' | head -n1 || echo "missing")"; fi
 echo "Versions: node ${NODE_VER} npm ${NPM_VER} go ${GO_VER_STR} required: node >=${REPO_NODE_MIN} (rec ${REPO_NODE_RECOMMENDED}), go >=${REPO_GO_MIN}"
 
-# Node check
+install_node_via_brew_or_artifact() {
+  local have="$1" need="$2"
+  # Try Linuxbrew formulae first (approved taps only, never sudo)
+  if command -v brew >/dev/null 2>&1; then
+    if brew list node@20 >/dev/null 2>&1; then echo "brew node@20 already installed"; return 0; fi
+    if brew_install_formula_if_needed "node@20" "homebrew/core"; then
+      export PATH="$(brew --prefix node@20)/bin:$PATH"
+      return 0
+    fi
+  fi
+  verify_or_install_runtime "node" "$have" "$need" "QBENCH_APPROVED_NODE_INSTALLER"
+}
+install_go_via_brew_or_artifact() {
+  local have="$1" need="$2"
+  if command -v brew >/dev/null 2>&1; then
+    if brew list go >/dev/null 2>&1; then
+      local bv; bv="$(go version 2>/dev/null | grep -oE 'go1\.[0-9]+\.[0-9]+' | sed 's/go//' | head -n1 || echo "missing")"
+      if [[ "$(printf "%s\n%s\n" "$need" "$bv" | sort -V | head -n1)" == "$need" ]]; then echo "brew go $bv meets $need"; return 0; fi
+    fi
+    if brew_install_formula_if_needed "go" "homebrew/core"; then
+      export PATH="$(brew --prefix go)/bin:$PATH"
+      return 0
+    fi
+  fi
+  verify_or_install_runtime "go" "$have" "$need" "QBENCH_APPROVED_GO_INSTALLER"
+}
+
 NODE_RC=0
 if [[ "$NODE_VER" == "missing" ]]; then
-  verify_or_install_runtime "node" "missing" "$REPO_NODE_RECOMMENDED" "QBENCH_APPROVED_NODE_INSTALLER" || NODE_RC=$?
+  check_disk_space || exit 1
+  install_node_via_brew_or_artifact "missing" "$REPO_NODE_RECOMMENDED" || NODE_RC=$?
   if [[ $NODE_RC -ne 0 ]]; then exit $NODE_RC; fi
   NODE_VER="$(node -v | sed 's/^v//' || echo "missing")"
 elif [[ "$(printf "%s\n%s\n" "$REPO_NODE_MIN" "$NODE_VER" | sort -V | head -n1)" != "$REPO_NODE_MIN" ]]; then
-  # NODE_VER < REPO_NODE_MIN
-  verify_or_install_runtime "node" "$NODE_VER" "$REPO_NODE_RECOMMENDED" "QBENCH_APPROVED_NODE_INSTALLER" || NODE_RC=$?
+  check_disk_space || exit 1
+  install_node_via_brew_or_artifact "$NODE_VER" "$REPO_NODE_RECOMMENDED" || NODE_RC=$?
   if [[ $NODE_RC -ne 0 ]]; then exit $NODE_RC; fi
 fi
-# npm check (if node ok but npm missing/outdated)
 if ! command -v npm >/dev/null 2>&1; then
-  echo "error: npm missing (node ${NODE_VER} present but npm not). Install approved Node bundle that includes npm $REPO_NPM_MIN+ (see docs/VM_APPROVED_RUNTIMES.md, QBENCH_APPROVED_NODE_INSTALLER)." >&2
+  echo "error: npm missing (node ${NODE_VER} present but npm not). Install approved Node bundle that includes npm $REPO_NPM_MIN+ (see docs/VM_APPROVED_RUNTIMES.md, QBENCH_APPROVED_NODE_INSTALLER, or brew node@20)." >&2
   exit 1
 fi
 
-# Go check
 GO_RC=0
 if [[ "$GO_VER_STR" == "missing" ]]; then
-  verify_or_install_runtime "go" "missing" "$REPO_GO_MIN" "QBENCH_APPROVED_GO_INSTALLER" || GO_RC=$?
+  check_disk_space || exit 1
+  install_go_via_brew_or_artifact "missing" "$REPO_GO_MIN" || GO_RC=$?
   if [[ $GO_RC -ne 0 ]]; then exit $GO_RC; fi
   GO_VER_STR="$(go version | grep -oE 'go1\.[0-9]+\.[0-9]+' | sed 's/go//' | head -n1 || echo "missing")"
 elif [[ "$(printf "%s\n%s\n" "$REPO_GO_MIN" "$GO_VER_STR" | sort -V | head -n1)" != "$REPO_GO_MIN" ]]; then
-  verify_or_install_runtime "go" "$GO_VER_STR" "$REPO_GO_MIN" "QBENCH_APPROVED_GO_INSTALLER" || GO_RC=$?
+  check_disk_space || exit 1
+  install_go_via_brew_or_artifact "$GO_VER_STR" "$REPO_GO_MIN" || GO_RC=$?
   if [[ $GO_RC -ne 0 ]]; then exit $GO_RC; fi
 fi
 
-# Docker check (do not auto-install; privileged, requires admin)
+# Docker daemon access (never grant public UI Docker access; check before builds)
 if ! command -v docker >/dev/null 2>&1; then
-  echo "error: docker not found (required for Qdrant per-run containers). Install from approved Nutanix image source only (not guessing apt/yum)." >&2
-  echo "  Ask Nutanix infra for approved Docker/runtime for this image; after install verify with: docker info" >&2
+  echo "error: docker not found (required for Qdrant per-run containers, pinned $QDRANT_IMAGE). Install from approved Nutanix image source only (not guessing apt/yum)." >&2
+  echo "  Manual recovery: ask Nutanix infra for approved Docker for $OS_ID $OS_VERSION; verify with: docker info" >&2
+  exit 1
+fi
+if ! run_with_timeout 10 docker info >/dev/null 2>&1; then
+  echo "error: docker daemon not accessible (docker info failed). Start docker: sudo systemctl start docker (as privileged user) and ensure your user is in docker group; do not expose docker TCP." >&2
   exit 1
 fi
 command -v openssl >/dev/null 2>&1 || echo "warning: openssl not found; self-signed TLS cert generation will be skipped (provide QBENCH_TLS_CERT/KEY for https)." >&2
 
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "Dry-run: preflight passed (OS $OS_ID $OS_VERSION, tools ok, disk ok, Git ok). No build/start performed."
+  echo "Dry-run: preflight passed (OS $OS_ID $OS_VERSION, tools ok, disk ok, Git ok, brew ok). No build/start performed."
   exit 0
 fi
 
@@ -433,7 +658,7 @@ if [[ -d "/data" ]] && has_writable_dir "/data"; then
   fi
 fi
 
-# ---- 4. Port and runtime checks (FR-2.6) ----
+# ---- 4. Port and runtime checks (FR-2.6) — idempotent, never delete user data ----
 port_in_use() {
   local p="$1"
   if command -v ss >/dev/null 2>&1; then ss -ltn "sport = :$p" 2>/dev/null | grep -q LISTEN
@@ -442,42 +667,77 @@ port_in_use() {
   elif command -v fuser >/dev/null 2>&1; then fuser "$p/tcp" >/dev/null 2>&1
   else return 1; fi
 }
-for p in "$PUBLIC_PORT" "$UI_PORT" "$BACKEND_PORT"; do
-  if port_in_use "$p"; then
-    echo "error: port $p is already in use. Stop that process or set QBENCH_PUBLIC_PORT/QBENCH_UI_PORT/QBENCH_BACKEND_PORT." >&2
-    exit 1
+# Idempotent rerun: if services already healthy, don't fail on ports-in-use — verify and exit mostly no-op
+already_running=false
+if run_with_timeout 5 curl -fs "$BACKEND_URL/healthz" >/dev/null 2>&1 && run_with_timeout 5 curl -fs "$UI_URL" >/dev/null 2>&1; then
+  # Check if our pidfiles/systemd indicate we own these ports
+  if [[ -d /run/systemd/system ]] && systemctl is-active --quiet qbench-backend 2>/dev/null; then already_running=true
+  elif [[ -f "$LOG_DIR/backend.pid" && -f "$LOG_DIR/ui.pid" ]]; then
+    if kill -0 "$(cat "$LOG_DIR/backend.pid" 2>/dev/null)" 2>/dev/null && kill -0 "$(cat "$LOG_DIR/ui.pid" 2>/dev/null)" 2>/dev/null; then already_running=true; fi
   fi
-done
-docker info >/dev/null 2>&1 || { echo "warning: Docker not reachable; benchmark runs will fail until docker is running." >&2; }
-QDRANT_IMAGE="${QBENCH_QDRANT_IMAGE:-qdrant/qdrant:v1.13.4}"
-if ! docker image inspect "$QDRANT_IMAGE" >/dev/null 2>&1; then
-  echo "Pulling pinned Qdrant image $QDRANT_IMAGE from approved registry..."
-  if ! run_with_timeout 120 docker pull "$QDRANT_IMAGE" 2>&1; then
-    echo "warning: could not pull $QDRANT_IMAGE; runs will fail until image is available. Check registry access and disk space (df -h $DATA_DIR)." >&2
+  if [[ "$already_running" == "true" ]]; then
+    echo "Q-Bench services already running (healthz ok, ports owned) — re-running is safe and mostly no-op; verifying build and health..."
   fi
 fi
-# Disk space check (informational after pull, but already enforced early; re-show)
+if [[ "$already_running" != "true" ]]; then
+  for p in "$PUBLIC_PORT" "$UI_PORT" "$BACKEND_PORT"; do
+    if port_in_use "$p"; then
+      echo "error: port $p is already in use by non-Q-Bench process. Stop that process or set QBENCH_PUBLIC_PORT/QBENCH_UI_PORT/QBENCH_BACKEND_PORT." >&2
+      echo "Manual recovery: lsof -i :$p or ss -ltnp sport = :$p to find owner; do not run broad docker prune (never deletes user data/volumes)." >&2
+      exit 1
+    fi
+  done
+fi
+# Docker daemon access check (never grant public UI Docker access)
+QDRANT_IMAGE="${QBENCH_QDRANT_IMAGE:-qdrant/qdrant:v1.13.4}"
+if ! run_with_timeout 10 docker info >/dev/null 2>&1; then
+  cat >&2 <<EOF
+error: docker daemon not accessible (docker info failed after 10s).
+Never grant the public UI Docker access; daemon is for per-benchmark Qdrant only (pinned $QDRANT_IMAGE).
+Manual recovery: sudo systemctl start docker (as privileged user), ensure user in docker group (sudo usermod -aG docker \$USER && newgrp docker), verify with docker info. Do not run docker prune --all (never deletes user volumes).
+EOF
+  if [[ "$DRY_RUN" == "true" ]]; then echo "dry-run: docker daemon check would fail here (non-fatal for dry-run)." >&2
+  else exit 1
+  fi
+fi
+if ! docker image inspect "$QDRANT_IMAGE" >/dev/null 2>&1; then
+  check_disk_space || exit 1
+  echo "Pulling pinned Qdrant image $QDRANT_IMAGE from approved registry (never deletes user volumes)..."
+  if ! run_with_timeout 120 docker pull "$QDRANT_IMAGE" 2>&1; then
+    cat >&2 <<EOF
+error: failed to pull $QDRANT_IMAGE (timeout or network/registry failure after 120s).
+Manual recovery: check VM can reach approved registry, free disk (df -h $DATA_DIR), retry: docker pull $QDRANT_IMAGE. Do not run prune that deletes datasets.
+EOF
+    exit 1
+  fi
+fi
+# Storage checks before builds (do not proceed when / or /data low)
+check_disk_space || exit 1
 df -h "$DATA_DIR" 2>/dev/null | tail -n1 || true
 df -h "${TMPDIR:-/tmp}" 2>/dev/null | tail -n1 || true
 
-# ---- 5. Build UI and backend reproducibly (FR-2.4) ----
-echo "Installing UI dependencies (npm ci from lockfile)..."
+# ---- 5. Build UI and backend reproducibly (lockfile-backed, no bare npm install) ----
+echo "Installing UI dependencies (lockfile-backed: npm ci)..."
 if [[ -f "$ROOT/package-lock.json" ]]; then
-  # Run as invoking user to preserve npm cache ownership; never via sudo
+  check_disk_space || exit 1
+  echo "Running: npm ci --prefix $ROOT (source: $ROOT/package-lock.json, cache $NPM_CONFIG_CACHE, as invoking user, never sudo)"
   if ((${#GIT_AS_USER_CMD[@]})); then "${GIT_AS_USER_CMD[@]}" env NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-}" npm ci --prefix "$ROOT"
   else (cd "$ROOT" && npm ci); fi
 else
-  echo "warning: no package-lock.json; running npm install (prefer npm ci with lockfile for reproducible builds)." >&2
-  if ((${#GIT_AS_USER_CMD[@]})); then "${GIT_AS_USER_CMD[@]}" env NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-}" npm install --prefix "$ROOT"
-  else (cd "$ROOT" && npm install); fi
+  cat >&2 <<EOF
+error: package-lock.json missing in $ROOT — cannot run bare npm install (repository specifies lockfile-backed npm ci).
+Manual recovery: ensure checkout is complete (git status), restore package-lock.json from git (git checkout HEAD -- package-lock.json), or re-clone. Do not guess package manager.
+EOF
+  exit 1
 fi
-echo "Building UI for production (next build)..."
-# VM mode must use relative same-origin API path, not localhost, to avoid browser CORS
+echo "Building UI for production (next build, lockfile-backed)..."
+check_disk_space || exit 1
 export NEXT_PUBLIC_BENCH_API_BASE="${NEXT_PUBLIC_BENCH_API_BASE:-/api/v1}"
-echo "NEXT_PUBLIC_BENCH_API_BASE=$NEXT_PUBLIC_BENCH_API_BASE (relative same-origin, no CORS)"
+echo "NEXT_PUBLIC_BENCH_API_BASE=$NEXT_PUBLIC_BENCH_API_BASE (relative same-origin, no CORS, build caches on /data when / low)"
 (cd "$ROOT" && npm run build)
 
-echo "Building Go backend..."
+echo "Building Go backend (backend command as defined by repo)..."
+check_disk_space || exit 1
 (cd "$ROOT/backend" && go build -o bin/qbench-server ./cmd/qbench-server)
 
 # ---- 6. Discover public origin and TLS (FR-3, §7) ----

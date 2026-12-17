@@ -14,20 +14,21 @@ Next.js chat-first UI + Go backend that runs Qdrant in Docker per benchmark, str
 
 Local uses `NEXT_PUBLIC_BENCH_API_BASE=http://localhost:8080/api/v1` direct, `logs/ui.log`, foregrounded Go. See `start.local.sh` header and `backend/README.md` Configuration table.
 
-### Nutanix Linux VM — one-command production
+### Nutanix Linux VM — one-command bootstrap (single command checks, installs, builds, starts, verifies)
 
-Target is the approved Nutanix corporate Linux VM image (`https://<VM>:3000` via TLS proxy to loopback backends). Generic Linux checks without guessing a package manager; provide exact image/distro/version/arch to finalize OS bootstrap.
+Target is the **approved** Nutanix VM image `nutanix-rocky-9.4-x86_64-2026.2` / `nutanix-rhel-9.4-x86_64-2026.2` (`x86_64`, `dnf`+`systemd`, `/data` preferred — see `docs/VM_APPROVED_RUNTIMES.md` for exact allowlist). On unsupported OS `start.vm.sh` stops with provisioning instruction — it never installs or replaces Linux.
 
 ```bash
-git clone <repo> && cd q-bench
-./start.vm.sh               # build (npm ci + next build + go build) + start, print https://<VM>:3000
-./start.vm.sh --dry-run     # preflight only
-./status.vm.sh              # ports/health/docker/logs
+git clone <repo> && cd q-bench   # prefer /data/q-bench when / is low (auto-detected)
+./start.vm.sh               # checks OS/arch, Git (as you, timeout 15s), disk/writable, Linuxbrew (/data/linuxbrew) + Node>=18.17/rec20.9 + Go>=1.26.4 (from package-lock.json/go.mod) via approved brew/dnf/internal artifact (never sudo for brew/git/npm/go), builds (npm ci + next build, go build), starts proxy/backend/UI, verifies https://<VM>:3000/healthz
+./start.vm.sh --dry-run     # check-only: prerequisites, disk, Git, runtimes, brew, docker
+./start.vm.sh --install     # allow approved user-space installs into /data/qbench-runtimes (still no system replace, needs QBENCH_APPROVED_* source if not already present)
+./status.vm.sh              # ports/health/docker/logs (diagnostics only, never configures firewall/NAT)
 ./logs.vm.sh                # tail logs (redacted)
-./stop.vm.sh                # stop all (idempotent, never deletes datasets/reports)
+./stop.vm.sh                # stop all (idempotent, never deletes datasets/reports/volumes, no prune)
 ```
 
-Full prerequisites (VM NIC/route/firewall/NAT by admin, trusted cert with IP/DNS SAN, SSO or pilot VPN allowlist, outbound NAI `https://tokens.corp.nutanix.com/...` reachable) and architecture are in `docs/VM_DEPLOYMENT.md`. `start.vm.sh` cannot configure Prism/upstream network — admin must open inbound TCP `3000` to Nutanix network/VPN.
+One-command flow is idempotent and mostly no-op on rerun (detects already-healthy services, skips ports). Host prerequisites only via explicitly approved `dnf --enablerepo=<QBENCH_APPROVED_DNF_REPO>` with minimum privilege; if approval/source/privilege missing, script stops with exact `sudo dnf install --enablerepo=…` command. Never deletes user files, benchmark data, reports, or Colima disks. See `docs/VM_DEPLOYMENT.md` for architecture + manual recovery path and `docs/VM_APPROVED_RUNTIMES.md` for exact supported image/source configuration (if `TBD`, blocker is reported, not guessed).
 
 ### Wrapper `start.sh`
 
@@ -36,7 +37,7 @@ Documented dispatch: macOS → `start.local.sh` (next dev), Linux → `start.vm.
 ## Architecture modes
 
 - **Local (`start.local.sh`):** `next dev` on `localhost:3000`, Go on `:8080` (all interfaces via `QBENCH_ADDR=:8080`), CORS `localhost:3000`, foreground Go + background UI.
-- **VM (`start.vm.sh`):** `next start` on `127.0.0.1:3001` + Go on `127.0.0.1:8080` (loopback only) behind `scripts/vm-proxy.mjs` TLS terminator on `:3000` (`proxy_buffering off` for SSE). Browser uses relative `/api/v1`. Persistent `QBENCH_DATA_DIR` outside clone (`/var/lib/qbench` → `~/qbench-data` → `./data`), pinned `qdrant/qdrant:v1.13.4`, `QBENCH_PUBLIC_ORIGIN` (`https://<VM>:3000` validated), systemd if available else nohup pidfiles surviving SSH exit.
+- **VM (`start.vm.sh`):** `next start` on `127.0.0.1:3001` + Go on `127.0.0.1:8080` (loopback only) behind `scripts/vm-proxy.mjs` TLS terminator on `:3000` (`proxy_buffering off` for SSE). Browser uses relative `/api/v1`. Linuxbrew at `/data/linuxbrew` (reused, bootstrapped only from `QBENCH_APPROVED_BREW_INSTALLER`), Node/Go via approved `brew` or internal tarball into `/data/qbench-runtimes` (never system replace, never `sudo` for user ops), caches on `/data` (`/data/.npm-cache`, `/data/.gocache`, `/data/tmp`) when `/` low, persistent `QBENCH_DATA_DIR` outside clone (`/var/lib/qbench` → `~/qbench-data` → `./data`), pinned `qdrant/qdrant:v1.13.4`, `QBENCH_PUBLIC_ORIGIN` (`https://<VM>:3000` validated), systemd if available else nohup pidfiles surviving SSH exit. Never `prune` volumes.
 
 Never run `next dev` for the team VM mode — use production build/start.
 
@@ -60,6 +61,13 @@ npm run typecheck && npm test && npm run build   # 13 routes (UI, API mock), jsd
 cd backend && go vet ./... && go test -race ./...  # 9 pkgs, Docker/Qdrant faked
 ```
 
-## Support
+## Support & manual recovery
 
-Supported OS for VM is the standard Nutanix Linux image (image name/distro/version/arch TBD before OS-specific installs finalized). Do not claim support for arbitrary Linux; on unsupported OS `start.vm.sh` fails with actionable instructions. For pilot with self-signed cert, `curl -k https://<VM>:3000/healthz`; provision trusted cert (IP SAN if IP, else DNS SAN) before org-wide rollout.
+**Supported VM images:** `nutanix-rocky-9.4-x86_64-2026.2` / `nutanix-rhel-9.4-x86_64-2026.2` (`rocky|rhel 9.4`, `x86_64`, `dnf` — `docs/VM_APPROVED_RUNTIMES.md`). On unsupported OS `start.vm.sh` fails with `Provisioning instruction: provision a VM from Nutanix image catalog…` — do not install/replace Linux. For pilot self-signed cert, `curl -k https://<VM>:3000/healthz`; provision trusted cert (IP SAN if IP, else DNS SAN) before org-wide.
+
+**Manual recovery path (when approved source/privilege missing):**
+- `QBENCH_APPROVED_BREW_INSTALLER`/`NODE_INSTALLER`/`GO_INSTALLER`/`DNF_REPO` unset → script prints exact blocker and `Set QBENCH_APPROVED_*=/path/to/approved-artifact and re-run with --install` or `sudo dnf install --enablerepo=<approved-repo> <pkg>`.
+- Low disk (`/ <1GiB` or `/data <5GiB rec`) → free space or `QBENCH_DATA_DIR=/data/qbench-data QBENCH_TMP_DIR=/data/tmp` (prefers `/data` automatically).
+- Git auth/network timeout (15s) → `ssh-add -l`, `GIT_SSH_COMMAND="ssh -vvv" git ls-remote` as your user (never via sudo).
+- Docker daemon not accessible → `sudo systemctl start docker` + `usermod -aG docker` as privileged user, not via UI.
+- No approved source documented → blocker in `docs/VM_APPROVED_RUNTIMES.md` — request from Nutanix infra with exact version from `package-lock.json`/`go.mod`, do not guess.
