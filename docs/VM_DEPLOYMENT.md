@@ -14,8 +14,11 @@ Data: QBENCH_DATA_DIR outside repo (default /var/lib/qbench, fallback $HOME/qben
 
 ## Prerequisites — must be supplied before org-wide use
 
-- **Approved Nutanix Linux VM image:** exact image name, distro, version, arch, package manager, service manager. `start.vm.sh` verifies Linux and tools; on unsupported OS it fails with instructions rather than guessing. Until the image is supplied, OS bootstrap is generic.
-- **Network:** routable VM address/DNS from authorized users; NIC, firewall/security policy, NAT/port-forward configured by VM/network admin (`start.vm.sh` cannot configure Prism/upstream). Open inbound TCP `3000` only to Nutanix network/VPN or identity allowlist.
+- **Approved Nutanix Linux VM image:** exact image name, distro, version, arch, package manager, service manager (`QBENCH_APPROVED_IMAGE_ID` in `docs/VM_APPROVED_RUNTIMES.md:TBD`). `start.vm.sh` verifies Linux, checks for `/data`, and reports OS; on genuinely unsupported hosts it fails with instructions rather than guessing. Until the exact image is supplied, OS bootstrap is generic with warnings.
+- **Runtimes (from repo, not invented):** Node `>=18.17` (rec `>=20.9`, Next 16.5.2) and Go `>=1.26.4` (`backend/go.mod`). If missing/outdated, `start.vm.sh` only installs from a Nutanix-approved source (`QBENCH_APPROVED_NODE_INSTALLER` / `QBENCH_APPROVED_GO_INSTALLER`) into `QBENCH_RUNTIME_DIR` (`/data/qbench-runtimes` by default, not replacing system runtimes). If that source is unknown, it stops with exact blocker — see `docs/VM_APPROVED_RUNTIMES.md`. Never `curl|bash` arbitrary URLs.
+- **Disk & writable locations:** `start.vm.sh` checks `/` has `>=1 GiB` free and fails fast (never deletes user data or silently continues). If `/` is low but `/data` has space, it prefers `/data` for checkout (`/data/q-bench`), build caches (`/data/.npm-cache`, `/data/.gocache`, `/data/tmp` via `TMPDIR`/`QBENCH_TMP_DIR`), and persistent data (`QBENCH_DATA_DIR=/data/qbench-data`). All dirs are tested writable before builds.
+- **Git as invoking user:** `start.vm.sh` runs `git ls-remote` as `$SUDO_USER` (not via `sudo`) with `timeout 15s` and actionable auth/network diagnostics so their SSH key/agent is used. Provide a reachable git remote and loaded agent (`ssh-add -l`).
+- **Network:** routable VM address/DNS from authorized users; NIC, firewall/security policy, NAT/port-forward configured by VM/network admin (`start.vm.sh` never configures Prism/firewall/NAT/SSH tunnels/port forwarding — diagnostics/instructions only). Open inbound TCP `3000` only to Nutanix network/VPN or identity allowlist.
 - **TLS:** browser-trusted cert+key for `https://<VM>:3000`. If users use raw IP, cert must contain IP as SAN; otherwise use internal DNS. Self-signed pilot cert is generated with SAN for discovered host/IP if `openssl` is present and no cert exists — replace with trusted cert for org use. Plain HTTP is for isolated local dev only; never org-wide.
 - **Auth:** corporate SSO/auth mechanism or, for restricted pilot, VPN/allowlist. NuToken is for NAI inference only, not Q-Bench login. Until SSO is integrated, deployment is pilot-only, not org-wide.
 - **Outbound NAI:** VM can resolve and TLS to `https://tokens.corp.nutanix.com/enterpriseai/gateway/v1`; respect `HTTPS_PROXY`/`SSL_CERT_FILE`, never disable verification.
@@ -29,14 +32,15 @@ git clone <repo> && cd q-bench
 ```
 
 What it does idempotently (safe to re-run, never deletes datasets/reports):
-1. Detect OS/version/arch and permissions.
-2. Check tools: `git`, `node` (≥18, ≥20.9 recommended), `npm`, `go` (from `go.mod` 1.26.4), `docker`, `curl`, port tool (`ss`/`lsof`/`netstat`/`fuser`), `openssl` for TLS. Missing → actionable install instructions from approved sources only.
-3. `npm ci` (reproducible) + `npm run build` (not `next dev`) with `NEXT_PUBLIC_BENCH_API_BASE=/api/v1` (relative), `go build -o backend/bin/qbench-server`.
-4. Create `QBENCH_DATA_DIR` (`/var/lib/qbench` if writable else `$HOME/qbench-data`; override with `QBENCH_DATA_DIR`) and `logs` with safe permissions.
-5. Verify ports free (`3000`, `3001`, `8080`), `docker info`, `qdrant/qdrant:v1.13.4` present or pull from approved registry.
-6. TLS: use `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` if set; else generate self-signed with SAN for discovered host/IP (pilot only).
-7. Start `qbench-backend` (`QBENCH_ADDR=127.0.0.1:8080`, `QBENCH_CORS_ORIGINS` includes `QBENCH_PUBLIC_ORIGIN`), `qbench-ui` (`127.0.0.1:3001`), `qbench-proxy` (`:3000` HTTPS if cert else HTTP) via systemd if available (root + `/run/systemd/system`) else nohup pidfiles surviving SSH exit.
-8. Health checks: `127.0.0.1:8080/healthz` + `127.0.0.1:3001` + `https://<VM>:3000/healthz` and `/api/v1/schema` via proxy; print URL, status, log locations. No secrets printed.
+1. Detect OS/version/arch and permissions; verify `/data` presence; check Git remote as invoking user with `timeout 15s` and auth/network diagnostics (never via `sudo`).
+2. Check disk (`/` ≥1 GiB, `/data` ≥5 GiB rec) — fails fast if full, prefers `/data` for checkout/caches/temp (`TMPDIR=/data/tmp`, `NPM_CONFIG_CACHE`, `GOCACHE`); verify writable dirs before builds.
+3. Check tools: `git`, `curl`, port tool, `openssl`; for `node`/`npm`/`go` verify versions from repo (`package.json`/`go.mod`) and if missing/outdated only install from Nutanix-approved source into `QBENCH_RUNTIME_DIR` (`/data/qbench-runtimes`) with `--install`, never replacing system runtimes or adding unapproved repos — otherwise stop with blocker from `docs/VM_APPROVED_RUNTIMES.md`.
+4. `npm ci` (reproducible) + `npm run build` (not `next dev`) with `NEXT_PUBLIC_BENCH_API_BASE=/api/v1` (relative), `go build -o backend/bin/qbench-server`.
+5. Create `QBENCH_DATA_DIR` (`/var/lib/qbench` if writable else `$HOME/qbench-data`; override with `QBENCH_DATA_DIR`) and `logs` with safe permissions.
+6. Verify ports free (`3000`, `3001`, `8080`), `docker info`, `qdrant/qdrant:v1.13.4` present or pull from approved registry.
+7. TLS: use `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` if set; else generate self-signed with SAN for discovered host/IP (pilot only).
+8. Start `qbench-backend` (`QBENCH_ADDR=127.0.0.1:8080`, `QBENCH_CORS_ORIGINS` includes `QBENCH_PUBLIC_ORIGIN`), `qbench-ui` (`127.0.0.1:3001`), `qbench-proxy` (`:3000` HTTPS if cert else HTTP) via systemd if available (root + `/run/systemd/system`) else nohup pidfiles surviving SSH exit.
+9. Health checks: `127.0.0.1:8080/healthz` + `127.0.0.1:3001` + `https://<VM>:3000/healthz` and `/api/v1/schema` via proxy; print URL, status, log locations. No secrets printed. Firewall/NAT diagnostics only (never auto-configure).
 
 ## Lifecycle
 
