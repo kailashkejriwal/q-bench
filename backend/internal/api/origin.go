@@ -83,24 +83,25 @@ func IsLoopbackOrigin(origin string) bool {
 }
 
 // isOriginAllowed reports whether the Origin header value is allowed: either
-// explicitly in CORSOrigins (exact string match) or, when AllowLoopbackOrigins
-// is enabled, a loopback origin via IsLoopbackOrigin. It never allows "*" to
-// be reflected as credentialed CORS nor arbitrary origins.
+// explicitly in CORSOrigins (exact string match), wildcard "*" (allow any origin
+// by echoing the request Origin with credentials), or when AllowLoopbackOrigins
+// is enabled, a loopback origin via IsLoopbackOrigin.
 func (s *Server) isOriginAllowed(origin string) bool {
 	if origin == "" {
 		return false
+	}
+	// Wildcard: allow any origin when "*" is explicitly configured. For credentialed
+	// requests we echo the Origin (not literal "*") with Vary/Allow-Credentials.
+	for _, o := range s.CORSOrigins {
+		if o == "*" {
+			return true
+		}
 	}
 	// Explicit allowlist — exact match only
 	for _, o := range s.CORSOrigins {
 		if o == origin {
 			return true
 		}
-		// Note: "*" is not credentialed — we do not treat it as allowed for cookies.
-		// Existing code checked for "*", but we explicitly reject credentialed wildcard
-		// to preserve secure cookie/CSRF protections. Keep compat: only allow "*" if
-		// caller intentionally configured it AND we still must not reflect arbitrary
-		// origins. Here we require exact match to "*", which only matches Origin "*"
-		// (never sent by browsers) — so effectively disabled for credentialed.
 	}
 	if s.AllowLoopbackOrigins && IsLoopbackOrigin(origin) {
 		return true

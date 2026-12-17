@@ -42,6 +42,7 @@ Tests: `go test -race ./...` (no Docker or network needed — Docker and Qdrant 
 | `QBENCH_CATALOG_REFRESH` | `30s` | Max frequency of catalog re-stat (re-parsed only when changed) |
 | `QBENCH_ALLOWED_DOWNLOAD_HOSTS` | `storage.googleapis.com` | Catalog URLs must use one of these hosts |
 | `QBENCH_CORS_ORIGINS` | `http://localhost:3000` (VM `https://<VM>:3000` via `QBENCH_PUBLIC_ORIGIN`) | Comma-separated UI origins (`*` allows any but never with credentialed cookies) |
+| `QBENCH_ALLOW_LOOPBACK_ORIGINS` | `true` | When true, allow loopback origins `http/https://localhost:*`, `http/https://127.0.0.1:*`, `http/https://[::1]:*` for local port forwarding (e.g., `ssh -L 3000:localhost:3000` → `https://127.0.0.1:3000`). Strict parsed exact host (no substring), any forwarded port. Canonical `QBENCH_PUBLIC_ORIGIN` unchanged; external origins still rejected. Set `false` for strict prod-only. |
 | `QBENCH_DOCKER_BIN` | `docker` | Docker CLI |
 | `QBENCH_QDRANT_IMAGE` | `qdrant/qdrant:v1.13.4` | Must match `qdrantVersion` in the schema (a mismatch is reported as a warning) |
 | `QBENCH_QDRANT_CPUS` / `QBENCH_QDRANT_MEMORY` | unset | Optional `docker run --cpus/--memory` limits |

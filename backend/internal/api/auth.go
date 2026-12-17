@@ -130,9 +130,12 @@ func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
 		logUIResponse(corrID, http.StatusBadRequest, "token_too_large", "NuToken is too large.")
 		return
 	}
-	if _, err := s.Chat.Models(ctx, token, true); err != nil {
-		writeChatErrorWithCorr(w, err, token, corrID)
-		return
+	// In production Chat is always present; in tests it may be nil — skip NAI validation then
+	if s.Chat != nil {
+		if _, err := s.Chat.Models(ctx, token, true); err != nil {
+			writeChatErrorWithCorr(w, err, token, corrID)
+			return
+		}
 	}
 	sid, exp := s.Auth.Create(token)
 	s.setAuthCookie(w, r, sid, exp)

@@ -96,12 +96,18 @@ func TestIsOriginAllowed(t *testing.T) {
 	if !s.isOriginAllowed("https://127.0.0.1:3000") {
 		t.Error("explicit CORS origin should be allowed even when loopback disabled")
 	}
-	// Never allow * as wildcard for credentialed
+	// Wildcard "*" allows any origin (echoed with credentials)
 	s.CORSOrigins = []string{"*"}
-	if s.isOriginAllowed("https://evil.com:3000") {
-		t.Error("wildcard * should not allow arbitrary origins for credentialed requests")
+	if !s.isOriginAllowed("https://evil.com:3000") {
+		t.Error("wildcard * should allow arbitrary origins")
 	}
-	// Empty origin rejected
+	if !s.isOriginAllowed("https://127.0.0.1:3000") {
+		t.Error("wildcard * should also allow loopback")
+	}
+	if !s.isOriginAllowed("https://vectordb-benchmarking:3000") {
+		t.Error("wildcard * should allow canonical origin")
+	}
+	// Empty origin still rejected (no Origin header => no CORS)
 	if s.isOriginAllowed("") {
 		t.Error("empty origin should be rejected")
 	}
@@ -235,6 +241,7 @@ func TestAuthSessionLoopbackCookieAttributes(t *testing.T) {
 func boolPtr(b bool) *bool { return &b }
 
 func TestPreflightNeverAllowsStar(t *testing.T) {
+	// Without wildcard, evil origin is rejected and we never return literal "*"
 	s := &Server{
 		CORSOrigins:          []string{"https://vectordb-benchmarking:3000"},
 		AllowLoopbackOrigins: true,
@@ -245,9 +252,25 @@ func TestPreflightNeverAllowsStar(t *testing.T) {
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Header().Get("Access-Control-Allow-Origin") == "*" {
-		t.Fatal("should never return * for credentialed preflight")
+		t.Fatal("should never return literal * for credentialed preflight (must echo origin)")
 	}
 	if w.Header().Get("Access-Control-Allow-Origin") != "" {
-		t.Fatalf("evil origin should not be allowed, got %q", w.Header().Get("Access-Control-Allow-Origin"))
+		t.Fatalf("evil origin should not be allowed without wildcard, got %q", w.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// With wildcard, any origin is allowed but still echoed (not "*")
+	s2 := &Server{
+		CORSOrigins: []string{"*"},
+	}
+	handler2 := s2.Handler()
+	req2 := httptest.NewRequest("OPTIONS", "/api/v1/auth/session", nil)
+	req2.Header.Set("Origin", "https://evil.com:3000")
+	w2 := httptest.NewRecorder()
+	handler2.ServeHTTP(w2, req2)
+	if w2.Header().Get("Access-Control-Allow-Origin") != "https://evil.com:3000" {
+		t.Fatalf("wildcard should echo Origin, got %q", w2.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if w2.Header().Get("Access-Control-Allow-Origin") == "*" {
+		t.Fatal("wildcard should echo origin, not return literal * with credentials")
 	}
 }

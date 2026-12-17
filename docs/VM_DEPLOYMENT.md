@@ -62,6 +62,7 @@ Restart/upgrade is non-destructive: code rebuild keeps `QBENCH_DATA_DIR/datasets
 | `QBENCH_DATA_DIR` | `/var/lib/qbench` → `~/qbench-data` → `./data` | Persistent datasets/runs outside clone (no log files; logs are foreground only) |
 | `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` | `$DATA_DIR/certs/tls.crt/.key` | Trusted cert+key; if missing, self-signed pilot cert generated |
 | `QBENCH_CORS_ORIGINS` | `$PUBLIC_ORIGIN` | Browser origins allowed (never `*` with cookies) |
+| `QBENCH_ALLOW_LOOPBACK_ORIGINS` | `true` | Loopback forwarding policy: when `true`, allows `http/https://localhost:*, http/https://127.0.0.1:*, http/https://[::1]:*` (any forwarded local port) for browser via `ssh -L` / local port forward. Canonical `QBENCH_PUBLIC_ORIGIN` (e.g., `https://vectordb-benchmarking:3000`) unchanged; external origins still rejected via strict parsed exact host (no substring, no `*`). Set `false` to allow only explicit `QBENCH_CORS_ORIGINS`. |
 | `QBENCH_MAX_CONCURRENT_RUNS` | `1` | Concurrent heavy runs queued; 409/429 beyond limit |
 | `QBENCH_LLM_ENABLED` | `true` (deprecated, ignored) | Live chat is always enabled; gateway/model have defaults |
 | `QBENCH_LLM_API_BASE` | `https://tokens.corp.nutanix.com/enterpriseai/gateway/v1` | Gateway (must be https) |
