@@ -20,6 +20,7 @@ type Config struct {
 	AllowedDownloadHosts []string
 	CORSOrigins          []string
 	PublicOrigin         string
+	AllowLoopbackOrigins bool
 
 	DockerBin    string
 	QdrantImage  string
@@ -105,6 +106,10 @@ func Load() (Config, error) {
 	c.SessionCookieName = env("QBENCH_SESSION_COOKIE_NAME", "qbench_session")
 	parse("QBENCH_SESSION_COOKIE_SECURE", func() (e error) {
 		c.SessionCookieSecure, e = strconv.ParseBool(env("QBENCH_SESSION_COOKIE_SECURE", "true"))
+		return
+	})
+	parse("QBENCH_ALLOW_LOOPBACK_ORIGINS", func() (e error) {
+		c.AllowLoopbackOrigins, e = strconv.ParseBool(env("QBENCH_ALLOW_LOOPBACK_ORIGINS", "true"))
 		return
 	})
 	// Merge QBENCH_PUBLIC_ORIGIN into CORS allowlist so same-origin VM proxy works without extra CORS config.

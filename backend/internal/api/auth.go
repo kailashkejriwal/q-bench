@@ -90,15 +90,9 @@ func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
 	ctx, corrID := ensureCorrID(r.Context())
 	r = r.WithContext(ctx)
 	// Live chat is always enabled; do not gate on QBENCH_LLM_ENABLED.
+	// Origin/CSRF check: allow canonical VM origin(s) plus loopback origins when enabled.
 	if origin := r.Header.Get("Origin"); origin != "" && len(s.CORSOrigins) > 0 {
-		allowed := false
-		for _, o := range s.CORSOrigins {
-			if o == origin || o == "*" {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if !s.isOriginAllowed(origin) {
 			// Log incoming with correlation ID including full headers/body (body will be read below, but we need to log before returning)
 			// For cors_forbidden, body may contain token — redact fully
 			log.Printf("[NAI corr=%s] INCOMING POST /api/v1/auth/session cors_forbidden: Origin=%q not allowed; headers: %s", corrID, llm.Redact(origin, ""), llm.RedactHeadersString(r.Header, ""))

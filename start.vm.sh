@@ -810,6 +810,7 @@ else
   PUBLIC_ORIGIN="${QBENCH_PUBLIC_ORIGIN:-https://$DISCOVERED_HOST:$PUBLIC_PORT}"
 fi
 echo "Public origin: $PUBLIC_ORIGIN (TLS $TLS_MODE, discovered host $DISCOVERED_HOST)"
+echo "CORS: canonical public origin=$PUBLIC_ORIGIN (QBENCH_PUBLIC_ORIGIN, unchanged) | loopback forwarding origins enabled=$QBENCH_ALLOW_LOOPBACK_ORIGINS (QBENCH_ALLOW_LOOPBACK_ORIGINS=true to allow https://127.0.0.1:3000/https://localhost:<port> via local port forward; strict parsed exact host, no substring, no *, credentials preserved)"
 
 # ---- 7. Start backend, UI, proxy with supervision (FR-2.7) ----
 # ---- 7. Foreground backend-only logging supervisor (no detached, no log/pid files) ----
@@ -824,6 +825,9 @@ echo "Public origin: $PUBLIC_ORIGIN (TLS $TLS_MODE, discovered host $DISCOVERED_
 export QBENCH_ADDR="${QBENCH_ADDR:-127.0.0.1:${BACKEND_PORT}}"
 export QBENCH_CORS_ORIGINS="${QBENCH_CORS_ORIGINS:-$PUBLIC_ORIGIN}"
 export QBENCH_PUBLIC_ORIGIN="$PUBLIC_ORIGIN"
+# Loopback forwarding origins for local port forwarding/development (e.g., https://127.0.0.1:3000 via ssh -L)
+# Canonical public origin remains $PUBLIC_ORIGIN; this separate flag allows loopback only (localhost/127.0.0.1/[::1] http/https any port) via strict parsed checks, not substring.
+export QBENCH_ALLOW_LOOPBACK_ORIGINS="${QBENCH_ALLOW_LOOPBACK_ORIGINS:-true}"
 export QBENCH_DATA_DIR="$DATA_DIR"
 # Do not expose backend on public interface when behind proxy
 if [[ "$QBENCH_ADDR" != "127.0.0.1:"* && "$QBENCH_ADDR" != "localhost:"* && "$QBENCH_ADDR" != "[::1]:"* ]]; then

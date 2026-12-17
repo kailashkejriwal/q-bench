@@ -96,12 +96,14 @@ func run() error {
 	chatMgr := chat.NewManager(schema, cat, store, gw, chat.Options{
 		DefaultModel: cfg.LLMModel, CompatibleModels: cfg.LLMCompatibleModels, MaxToolRounds: cfg.LLMToolRounds})
 	log.Printf("chat assistant enabled: gateway %s, default model %s, reviewed models %v", cfg.LLMAPIBase, cfg.LLMModel, cfg.LLMCompatibleModels)
+	// Startup/configuration message showing canonical public origin and loopback forwarding policy
+	log.Printf("CORS config: canonical public origin=%q CORSOrigins=%v loopback forwarding enabled=%v (configure via QBENCH_ALLOW_LOOPBACK_ORIGINS=true|false, canonical via QBENCH_PUBLIC_ORIGIN)", cfg.PublicOrigin, cfg.CORSOrigins, cfg.AllowLoopbackOrigins)
 
 	secure := cfg.SessionCookieSecure
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		Handler: (&api.Server{
-			Schema: schema, Catalog: cat, Datasets: store, Runs: mgr, HostInfo: hostProvider, CORSOrigins: cfg.CORSOrigins, Chat: chatMgr,
+			Schema: schema, Catalog: cat, Datasets: store, Runs: mgr, HostInfo: hostProvider, CORSOrigins: cfg.CORSOrigins, AllowLoopbackOrigins: cfg.AllowLoopbackOrigins, Chat: chatMgr,
 			Auth: authStore, SessionCookieName: cfg.SessionCookieName, SessionCookieSecure: &secure,
 		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
