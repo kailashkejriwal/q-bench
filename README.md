@@ -43,7 +43,7 @@ Never run `next dev` for the team VM mode — use production build/start.
 
 ## Environment
 
-All `QBENCH_*` pass through to backend (see `backend/README.md` Configuration). NuToken is per-user via UI `type="password"` → `POST /api/v1/auth/session` → HttpOnly Secure `qbench_session` (memory-only, 30m idle 8h absolute), never in env/files/logs/prompts/reports. `QBENCH_LLM_ENABLED=true` only with approved non-secret `QBENCH_LLM_API_BASE`/`QBENCH_LLM_MODEL`; each user still submits their own token. Plain HTTP only for isolated local dev, never org-wide.
+All `QBENCH_*` pass through to backend (see `backend/README.md` Configuration). Live chat is always enabled (no `QBENCH_LLM_ENABLED` flag needed); `QBENCH_LLM_API_BASE`/`QBENCH_LLM_MODEL` have defaults but can be overridden. NuToken is per-user via UI `type="password"` → `POST /api/v1/auth/session` → HttpOnly Secure `qbench_session` (memory-only, 30m idle 8h absolute), never in env/files/logs/prompts/reports; each user still submits their own token. Plain HTTP only for isolated local dev, never org-wide.
 
 ## Project layout
 

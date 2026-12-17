@@ -81,9 +81,7 @@ func (s *Server) resolveAuthToken(w http.ResponseWriter, r *http.Request) (token
 
 // POST /api/v1/auth/session {token}
 func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
-	if !s.chatEnabled(w) {
-		return
-	}
+	// Live chat is always enabled; do not gate on QBENCH_LLM_ENABLED.
 	if origin := r.Header.Get("Origin"); origin != "" && len(s.CORSOrigins) > 0 {
 		allowed := false
 		for _, o := range s.CORSOrigins {
@@ -129,10 +127,7 @@ func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/auth/session => {authenticated, expiresAt}
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
-	if s.Chat == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "mode": "disabled"})
-		return
-	}
+	// Always enabled; no disabled mode. If Chat is nil (tests), treat as not disabled.
 	s.ensureAuthStore()
 	name := s.sessionCookieName()
 	ck, err := r.Cookie(name)

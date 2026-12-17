@@ -41,7 +41,7 @@ type Server struct {
 	CORSOrigins []string
 	Heartbeat   time.Duration
 
-	// Chat is the NAI-backed assistant; nil when QBENCH_LLM_ENABLED is off.
+	// Chat is the NAI-backed assistant; always enabled (QBENCH_LLM_ENABLED is deprecated).
 	Chat *chat.Manager
 
 	// Auth stores NuTokens server-side, keyed by opaque session IDs in HttpOnly cookies.

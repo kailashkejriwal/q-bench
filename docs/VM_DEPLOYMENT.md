@@ -63,7 +63,7 @@ Restart/upgrade is non-destructive: code rebuild keeps `QBENCH_DATA_DIR/datasets
 | `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` | `$DATA_DIR/certs/tls.crt/.key` | Trusted cert+key; if missing, self-signed pilot cert generated |
 | `QBENCH_CORS_ORIGINS` | `$PUBLIC_ORIGIN` | Browser origins allowed (never `*` with cookies) |
 | `QBENCH_MAX_CONCURRENT_RUNS` | `1` | Concurrent heavy runs queued; 409/429 beyond limit |
-| `QBENCH_LLM_ENABLED` | `false` | Live NAI only when approved non-secret gateway/model configured |
+| `QBENCH_LLM_ENABLED` | `true` (deprecated, ignored) | Live chat is always enabled; gateway/model have defaults |
 | `QBENCH_LLM_API_BASE` | `https://tokens.corp.nutanix.com/enterpriseai/gateway/v1` | Gateway (must be https) |
 | `QBENCH_LLM_MODEL` | `muse-spark-816b` | Default model if user has it and in reviewed list |
 | `QBENCH_SSO_ENABLED` | unset | Pilot = VPN allowlist; set when corporate SSO integrated |
@@ -94,7 +94,7 @@ ss -ltnp | grep qbenc  # only 3000 on 0.0.0.0, 3001/8080 on 127.0.0.1
 - **Health fails:** `cat $LOG_DIR/backend.log $LOG_DIR/ui.log $LOG_DIR/proxy.log`; `docker info`; `df -h $QBENCH_DATA_DIR`.
 - **CORS errors:** browser console Origin `https://<VM>:3000` must match `QBENCH_PUBLIC_ORIGIN` / `QBENCH_CORS_ORIGINS`; never `*` with `credentials:include`.
 - **TLS browser warning:** self-signed pilot cert — `curl -k` works but browser warns; provision trusted cert with IP/DNS SAN.
-- **NAI disabled/unavailable/invalid token:** UI shows `mode: disabled|live`, gateway unreachable, or `invalid_token`; check `QBENCH_LLM_ENABLED`/`QBENCH_LLM_API_BASE` and per-user `POST /api/v1/auth/session` (401/403 → re-enter NuToken).
+- **NAI unavailable/invalid token:** UI shows `mode: live`, gateway unreachable, or `invalid_token`; check `QBENCH_LLM_API_BASE` and per-user `POST /api/v1/auth/session` (401/403 → re-enter NuToken). `QBENCH_LLM_ENABLED` is deprecated and ignored.
 - **Firewall/NAT:** `start.vm.sh` cannot configure Prism/upstream; admin must allow `3000` inbound to VM.
 - **Qdrant pull fails:** check registry, `docker pull qdrant/qdrant:v1.13.4`, disk space (`df -h`).
 

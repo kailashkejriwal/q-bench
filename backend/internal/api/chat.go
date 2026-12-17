@@ -27,8 +27,9 @@ func writeCoded(w http.ResponseWriter, status int, code, msg string, fields []co
 }
 
 func (s *Server) chatEnabled(w http.ResponseWriter) bool {
+	// Live chat is always enabled; no env flag required. Keep nil check as safety for tests, but do not return disabled.
 	if s.Chat == nil {
-		writeCoded(w, http.StatusServiceUnavailable, "chat_disabled", "Live chat is disabled on this backend. Restart it with QBENCH_LLM_ENABLED=true to enable it.", nil)
+		writeCoded(w, http.StatusInternalServerError, "internal", "Chat manager not initialized.", nil)
 		return false
 	}
 	return true
@@ -113,9 +114,9 @@ type chatStatusResponse struct {
 }
 
 func (s *Server) chatStatus(w http.ResponseWriter, _ *http.Request) {
+	// Always enabled; QBENCH_LLM_ENABLED flag is deprecated.
 	if s.Chat == nil {
-		writeJSON(w, http.StatusOK, chatStatusResponse{Mode: "disabled",
-			Message: "Live chat is disabled on this backend. Restart it with QBENCH_LLM_ENABLED=true to enable it, or configure the run manually."})
+		writeJSON(w, http.StatusOK, chatStatusResponse{Enabled: true, Mode: "live", Message: "Chat manager not initialized; treating as live."})
 		return
 	}
 	writeJSON(w, http.StatusOK, chatStatusResponse{Enabled: true, Mode: "live"})

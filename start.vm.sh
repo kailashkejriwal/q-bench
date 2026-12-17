@@ -892,7 +892,7 @@ Environment=QBENCH_ADDR=${QBENCH_ADDR}
 Environment=QBENCH_DATA_DIR=${DATA_DIR}
 Environment=QBENCH_CORS_ORIGINS=${QBENCH_CORS_ORIGINS}
 Environment=QBENCH_PUBLIC_ORIGIN=${PUBLIC_ORIGIN}
-Environment=QBENCH_LLM_ENABLED=${QBENCH_LLM_ENABLED:-false}
+Environment=QBENCH_LLM_ENABLED=${QBENCH_LLM_ENABLED:-true}
 Environment=QBENCH_LLM_API_BASE=${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}
 Environment=QBENCH_LLM_MODEL=${QBENCH_LLM_MODEL:-muse-spark-816b}
 EnvironmentFile=-/etc/qbench/env
@@ -956,15 +956,12 @@ else
 fi
 
 # NAI gateway reachability report (FR-4) — diagnostics only, never disables verification
-if [[ "${QBENCH_LLM_ENABLED:-false}" == "true" ]]; then
-  echo "Chat assistant: live NAI enabled (gateway ${QBENCH_LLM_API_BASE:-default} model ${QBENCH_LLM_MODEL:-default}) — each user must still submit their own NuToken via UI/session."
-  if run_with_timeout 5 curl -fs "${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}/models" >/dev/null 2>&1; then
-    echo "NAI gateway: unexpectedly reachable without auth (check gateway); user NuToken still required."
-  else
-    echo "NAI gateway: not anonymously reachable (expected 401); backend will validate per-user NuToken via NAI on POST /api/v1/auth/session."
-  fi
+# Live chat is always enabled (QBENCH_LLM_ENABLED is deprecated).
+echo "Chat assistant: live NAI enabled (gateway ${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1} model ${QBENCH_LLM_MODEL:-muse-spark-816b}) — always enabled; each user must still submit their own NuToken via UI/session."
+if run_with_timeout 5 curl -fs "${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}/models" >/dev/null 2>&1; then
+  echo "NAI gateway: unexpectedly reachable without auth (check gateway); user NuToken still required."
 else
-  echo "Chat assistant: disabled (set QBENCH_LLM_ENABLED=true with approved gateway settings to enable live NAI). UI remains usable for manual configuration."
+  echo "NAI gateway: not anonymously reachable (expected 401); backend will validate per-user NuToken via NAI on POST /api/v1/auth/session."
 fi
 
 # ---- 8. Wait for health checks, then print URL/status/logs (FR-2.8, FR-6) ----

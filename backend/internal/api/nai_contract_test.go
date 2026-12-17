@@ -118,17 +118,23 @@ func lastMessage(req map[string]any) map[string]any {
 }
 
 func TestChatStatusAndDisabledMode(t *testing.T) {
-	s := &api.Server{Schema: loadSchema(t), Catalog: fakeCatalog{datasetsFixture}, Datasets: &fakeStore{}}
+	// Live chat is always enabled; even with Chat=nil, status should be live (no disabled mode).
+	s := &api.Server{Schema: loadSchema(t), Catalog: fakeCatalog{datasetsFixture}, Datasets: &fakeStore{}, Chat: chat.NewManager(loadSchema(t), fakeCatalog{datasetsFixture}, &fakeStore{status: map[string]contract.LocalState{}}, &llm.Client{BaseURL: "http://example.com/v1"}, chat.Options{DefaultModel: "muse-spark-816b"})}
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 	e := &env{t: t, srv: srv}
 	code, body := e.do("GET", "/api/v1/chat/status", "")
-	if code != 200 || body["enabled"] != false || body["mode"] != "disabled" || body["message"] == "" {
+	if code != 200 || body["enabled"] != true || body["mode"] != "live" {
 		t.Fatalf("%d %v", code, body)
 	}
-	code, body = e.do("POST", "/api/v1/chat", `{"message":"hi","model":"m"}`, "X-NuToken", testToken)
-	if code != http.StatusServiceUnavailable || body["code"] != "chat_disabled" {
-		t.Fatalf("%d %v", code, body)
+	// When Chat is nil, we now return internal error, not chat_disabled (live chat is always enabled).
+	s2 := &api.Server{Schema: loadSchema(t), Catalog: fakeCatalog{datasetsFixture}, Datasets: &fakeStore{}}
+	srv2 := httptest.NewServer(s2.Handler())
+	defer srv2.Close()
+	e2 := &env{t: t, srv: srv2}
+	code, body = e2.do("POST", "/api/v1/chat", `{"message":"hi","model":"m"}`, "X-NuToken", testToken)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("expected internal error when Chat nil, got %d %v", code, body)
 	}
 
 	c := newChatEnv(t)

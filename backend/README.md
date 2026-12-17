@@ -53,7 +53,7 @@ Tests: `go test -race ./...` (no Docker or network needed — Docker and Qdrant 
 | `QBENCH_SAMPLE_INTERVAL` | `2s` | Resource sampling interval |
 | `QBENCH_INDEXING_TIMEOUT` | `2h` | Max wait for the collection to become green |
 | `QBENCH_KEEP_CONTAINER` | `false` | Leave the Qdrant container running after a run (debugging) |
-| `QBENCH_LLM_ENABLED` | `false` | Enable the chat assistant (live NAI). Off by default; mock UI is shown when off |
+| `QBENCH_LLM_ENABLED` | `true` (deprecated, ignored) | Live chat is always enabled; flag is deprecated and ignored |
 | `QBENCH_LLM_API_BASE` | `https://tokens.corp.nutanix.com/enterpriseai/gateway/v1` | NAI Gateway base URL (must be `https://…`, routed via Go only) |
 | `QBENCH_LLM_MODEL` | `muse-spark-816b` | Default model ID; only used if returned for the user and on the reviewed list |
 | `QBENCH_LLM_MAX_TOKENS` | `4096` | `max_tokens` per NAI request |
@@ -68,7 +68,7 @@ See `../docs/VM_DEPLOYMENT.md` for the one-command production flow (`./start.vm.
 ## Chat assistant (NAI)
 
 *Entry:* the landing page is chat-first (`app/page.tsx:9`). `Configure manually` keeps the existing stepper.
-Live mode is opt-in: `QBENCH_LLM_ENABLED=true ./start.sh` (local) or `QBENCH_LLM_ENABLED=true ./start.vm.sh` (VM, per-user NuToken still required). When disabled, `GET /api/v1/chat/status` returns `mode: disabled` and the UI shows “assistant is off” (`components/ChatPanel.tsx:269`) instead of a raw 501.
+Live mode is always on: `./start.sh` (local) or `./start.vm.sh` (VM) start with live NAI; per-user NuToken still required. `GET /api/v1/chat/status` always returns `mode: live` (the `disabled` mode is retained only for backward compat).
 
 **Models:** on first NuToken entry the UI calls `GET /api/v1/chat/models` (`lib/api.ts:128`) which proxies the gateway `GET /models` with `Authorization: Bearer <NuToken>`. The backend filters to the reviewed `QBENCH_LLM_COMPATIBLE_MODELS` list and returns only those plus `unverified` count. The default is offered only when present for that user.
 
@@ -76,7 +76,7 @@ Live mode is opt-in: `QBENCH_LLM_ENABLED=true ./start.sh` (local) or `QBENCH_LLM
 
 **Flow:** user goal → `POST /api/v1/chat` with `{message, model, sessionId}` → Go `Manager.Send` calls `POST /chat/completions` with nested `type: function` tools (`chat/tools.go:67`), decodes `content:null` / `finish_reason:"tool_calls"` / numeric|null `stop_reason` (`llm.go:139`), dispatches only `get_capabilities`/`list_datasets`/`get_dataset`/`propose_run` against the real catalog, appends `assistant {tool_calls}` + `tool {tool_call_id, content}` and re-calls NAI (bounded rounds). Criteria (`goal`, `targetVectorCount`, `quantization`, `preference: smallest`) are retained in `Session.criteria` and `list_datasets` ranks by vector count then size (`chat/tools.go:364`). Validation via `propose_run` uses schema/catalog defaults; `Confirm` (`POST /api/v1/chat/{id}/confirm`) creates exactly one run idempotently and `ChatRunStatus` polls `/runs/{id}`.
 
-**Troubleshooting:** `401/403` → re-enter NuToken; `400 tools_unsupported` → choose another verified model; `context_limit` → start new conversation; `429` → wait and retry; `501 chat_disabled` → enable live flag. Mock mode (`NEXT_PUBLIC_BENCH_API_BASE` unset) shows a “Mock mode” badge and never calls NAI.
+**Troubleshooting:** `401/403` → re-enter NuToken; `400 tools_unsupported` → choose another verified model; `context_limit` → start new conversation; `429` → wait and retry. Mock mode (`NEXT_PUBLIC_BENCH_API_BASE` unset) shows a “Mock mode” badge and never calls NAI.
 
 ## API (`/api/v1`)
 
@@ -96,7 +96,7 @@ with the UI's step ids, so validation messages land on the right step.
 | `GET /runs/{id}/events` | SSE (see below) |
 | `GET /runs/{id}/report` | 404 until the run finishes |
 | `POST /runs/{id}/cancel` | 202; 409 if already finished |
-| `GET /chat/status` | `200 {enabled, mode: live\|disabled}`; shown when `QBENCH_LLM_ENABLED` is off |
+| `GET /chat/status` | `200 {enabled: true, mode: live}` (always live; `disabled` retained for backward compat) |
 | `GET /chat/models` | `200 {models: ChatModel[], defaultModel, unverified}` via NAI `GET /models`; 401 missing/invalid NuToken, 502 gateway error; supports `?refresh=1` |
 | `POST /chat` | `200 {sessionId, content, activities, proposal, runId}`; 400 token in message/too long, 401/403 NAI auth, 429 rate-limit, 504 NAI timeout; preserves session/criteria |
 | `POST /chat/{id}/confirm` | `201 {runId, status, created:true}` or `200 {runId, created:false}` duplicate; 409 stale proposal, 422 invalid config |

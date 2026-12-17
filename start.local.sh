@@ -4,14 +4,15 @@
 # For the shared Nutanix VM production mode, use ./start.vm.sh (https://<VM>:3000, proxy, loopback backends).
 #
 #   UI_PORT=3000 BACKEND_PORT=8080 ./start.local.sh
-#   QBENCH_LLM_ENABLED=true ./start.local.sh      # live NAI chat assistant (opt-in)
+#   ./start.local.sh      # live NAI chat assistant (always enabled; no flag needed)
 #
 # Every QBENCH_* variable set in the environment is passed to the backend unchanged; see
 # backend/README "Chat assistant" for the LLM settings. The NuToken is never configured here: enter it
 # in the UI, which keeps it in memory and sends it only to this backend.
+# QBENCH_LLM_ENABLED is deprecated; live chat is always on.
 set -euo pipefail
 
-: "${QBENCH_LLM_ENABLED:=false}"
+: "${QBENCH_LLM_ENABLED:=true}"
 export QBENCH_LLM_ENABLED
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,11 +34,7 @@ for port in "$UI_PORT" "$BACKEND_PORT"; do
 done
 docker info >/dev/null 2>&1 || echo "warning: Docker is not reachable; benchmark runs will fail until it is running." >&2
 
-if [[ "$QBENCH_LLM_ENABLED" == "true" ]]; then
-  echo "Chat assistant: live NAI (gateway ${QBENCH_LLM_API_BASE:-default}, default model ${QBENCH_LLM_MODEL:-default})."
-else
-  echo "Chat assistant: disabled. Set QBENCH_LLM_ENABLED=true to use live NAI."
-fi
+echo "Chat assistant: live NAI (gateway ${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}, default model ${QBENCH_LLM_MODEL:-muse-spark-816b}) — always enabled (QBENCH_LLM_ENABLED is deprecated)."
 
 echo "Building backend..."
 (cd "$ROOT/backend" && go build -o bin/qbench-server ./cmd/qbench-server)

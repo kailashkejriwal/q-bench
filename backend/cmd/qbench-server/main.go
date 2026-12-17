@@ -90,16 +90,12 @@ func run() error {
 
 	hostProvider := hostinfo.Provider{DataDir: cfg.DataDir, QdrantCPUs: cfg.QdrantCPUs, QdrantMemory: cfg.QdrantMemory}
 
-	var chatMgr *chat.Manager
 	authStore := auth.New(auth.Options{IdleTimeout: cfg.SessionIdleTimeout, AbsoluteLifetime: cfg.SessionAbsoluteLifetime})
-	if cfg.LLMEnabled {
-		gw := &llm.Client{BaseURL: cfg.LLMAPIBase, MaxTokens: cfg.LLMMaxTokens, Timeout: cfg.LLMTimeout}
-		chatMgr = chat.NewManager(schema, cat, store, gw, chat.Options{
-			DefaultModel: cfg.LLMModel, CompatibleModels: cfg.LLMCompatibleModels, MaxToolRounds: cfg.LLMToolRounds})
-		log.Printf("chat assistant enabled: gateway %s, default model %s, reviewed models %v", cfg.LLMAPIBase, cfg.LLMModel, cfg.LLMCompatibleModels)
-	} else {
-		log.Print("chat assistant disabled (set QBENCH_LLM_ENABLED=true to enable)")
-	}
+	// Live chat is always enabled; no QBENCH_LLM_ENABLED flag needed. Gateway still requires per-user NuToken.
+	gw := &llm.Client{BaseURL: cfg.LLMAPIBase, MaxTokens: cfg.LLMMaxTokens, Timeout: cfg.LLMTimeout}
+	chatMgr := chat.NewManager(schema, cat, store, gw, chat.Options{
+		DefaultModel: cfg.LLMModel, CompatibleModels: cfg.LLMCompatibleModels, MaxToolRounds: cfg.LLMToolRounds})
+	log.Printf("chat assistant enabled: gateway %s, default model %s, reviewed models %v", cfg.LLMAPIBase, cfg.LLMModel, cfg.LLMCompatibleModels)
 
 	secure := cfg.SessionCookieSecure
 	srv := &http.Server{

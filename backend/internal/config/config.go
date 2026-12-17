@@ -36,7 +36,7 @@ type Config struct {
 	IndexingTimeout   time.Duration
 	KeepContainer     bool
 
-	// Chat assistant via the NAI gateway; off unless QBENCH_LLM_ENABLED=true.
+	// Chat assistant via the NAI gateway; always enabled (QBENCH_LLM_ENABLED is deprecated and ignored).
 	LLMEnabled    bool
 	LLMAPIBase    string
 	LLMModel      string // preselected only if the user's model list contains it
@@ -91,7 +91,9 @@ func Load() (Config, error) {
 		return
 	})
 
-	parse("QBENCH_LLM_ENABLED", func() (e error) { c.LLMEnabled, e = strconv.ParseBool(env("QBENCH_LLM_ENABLED", "false")); return })
+	// QBENCH_LLM_ENABLED is deprecated: live chat is always enabled. Keep parsing for backward compat but force true.
+	parse("QBENCH_LLM_ENABLED", func() (e error) { c.LLMEnabled, e = strconv.ParseBool(env("QBENCH_LLM_ENABLED", "true")); return })
+	c.LLMEnabled = true
 	c.LLMAPIBase = env("QBENCH_LLM_API_BASE", "https://tokens.corp.nutanix.com/enterpriseai/gateway/v1")
 	c.LLMModel = env("QBENCH_LLM_MODEL", "muse-spark-816b")
 	parse("QBENCH_LLM_MAX_TOKENS", func() (e error) { c.LLMMaxTokens, e = positive("QBENCH_LLM_MAX_TOKENS", 4096); return })
@@ -125,14 +127,13 @@ func Load() (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	if c.LLMEnabled {
-		if strings.TrimSpace(c.LLMAPIBase) == "" {
-			return c, fmt.Errorf("QBENCH_LLM_API_BASE is required when QBENCH_LLM_ENABLED=true")
-		}
-		u, err := url.Parse(c.LLMAPIBase)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return c, fmt.Errorf("QBENCH_LLM_API_BASE is invalid: %q (must be https://...)", c.LLMAPIBase)
-		}
+	// Always validate gateway URL since chat is always enabled.
+	if strings.TrimSpace(c.LLMAPIBase) == "" {
+		return c, fmt.Errorf("QBENCH_LLM_API_BASE is required (live chat is always enabled)")
+	}
+	u, err := url.Parse(c.LLMAPIBase)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return c, fmt.Errorf("QBENCH_LLM_API_BASE is invalid: %q (must be https://...)", c.LLMAPIBase)
 	}
 	if c.DataDir, err = filepath.Abs(c.DataDir); err != nil {
 		return c, err
