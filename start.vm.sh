@@ -809,6 +809,8 @@ elif [[ "$TLS_MODE" == "http" && -z "${QBENCH_PUBLIC_ORIGIN:-}" ]]; then
 else
   PUBLIC_ORIGIN="${QBENCH_PUBLIC_ORIGIN:-https://$DISCOVERED_HOST:$PUBLIC_PORT}"
 fi
+QBENCH_ALLOW_LOOPBACK_ORIGINS="${QBENCH_ALLOW_LOOPBACK_ORIGINS:-true}"
+export QBENCH_ALLOW_LOOPBACK_ORIGINS
 echo "Public origin: $PUBLIC_ORIGIN (TLS $TLS_MODE, discovered host $DISCOVERED_HOST)"
 echo "CORS: canonical public origin=$PUBLIC_ORIGIN (QBENCH_PUBLIC_ORIGIN, unchanged) | loopback forwarding origins enabled=$QBENCH_ALLOW_LOOPBACK_ORIGINS (QBENCH_ALLOW_LOOPBACK_ORIGINS=true to allow https://127.0.0.1:3000/https://localhost:<port> via local port forward; strict parsed exact host, no substring, no *, credentials preserved)"
 
