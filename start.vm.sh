@@ -429,38 +429,50 @@ if [[ "$OS_ID" == "unknown" ]]; then
 else
   echo "note: approved Nutanix Linux VM image check: detected $OS_ID $OS_VERSION. If this is not the approved image, stop and verify prerequisites before installing dependencies." >&2
 fi
-# ---- 1. OS allowlist: accept only explicitly documented Nutanix VM images (docs/VM_APPROVED_RUNTIMES.md) ----
-# Derive from docs/VM_APPROVED_RUNTIMES.md table: rocky|rhel 9.4 (and 9.x compat), arch x86_64. Override via QBENCH_APPROVED_IMAGE_ID or QBENCH_APPROVED_OS_ALLOWLIST.
-QBENCH_APPROVED_OS_ALLOWLIST="${QBENCH_APPROVED_OS_ALLOWLIST:-rocky:9.4,rhel:9.4,rocky:9,rhel:9}"
+# ---- 1. OS compatibility: report distro/arch, never hard-fail on unlisted images ----
+# Rocky 8.10 x86_64 and similar are treated as untested warnings, not blockers. The script continues
+# when actual requirements pass (arch/libc, tools, Node/Go versions, Docker, disk/temp). Fail only
+# for demonstrated incompatibility or missing mandatory prerequisite.
 ARCH="$(uname -m)"
-SUPPORTED=false
-IFS=',' read -ra ALLOWLIST <<< "$QBENCH_APPROVED_OS_ALLOWLIST"
-for entry in "${ALLOWLIST[@]}"; do
-  e_id="${entry%%:*}"
-  e_ver="${entry##*:}"
-  # Allow major match: "rocky:9" matches "rocky 9.4"; "rocky:9.4" requires exact prefix
-  if [[ "$OS_ID" == "$e_id" && "$OS_VERSION" == "$e_ver"* ]]; then SUPPORTED=true; break; fi
-  if [[ "$OS_ID" == "$e_id" && "$e_ver" == "*" ]]; then SUPPORTED=true; break; fi
-done
-# Also accept explicit QBENCH_APPROVED_IMAGE_ID if set and matches current OS (owner-provided override)
+echo "Detected: $OS_ID $OS_VERSION arch $ARCH — will validate actual capabilities (not allowlist)"
+# Deprecation: QBENCH_APPROVED_IMAGE_ID / QBENCH_APPROVED_OS_ALLOWLIST are no longer mandatory.
+# If set, they are treated as advisory for reporting only; unlisted images proceed with warning.
 if [[ -n "${QBENCH_APPROVED_IMAGE_ID:-}" ]]; then
-  echo "note: QBENCH_APPROVED_IMAGE_ID=$QBENCH_APPROVED_IMAGE_ID (explicit override, checking only OS as documented)." >&2
-  # Do not bypass arch check
-  if [[ "$ARCH" != "x86_64" && "$ARCH" != "aarch64" ]]; then echo "warning: arch $ARCH not in documented list (x86_64 expected for Nutanix VM image)." >&2; fi
-else
-  if [[ "$SUPPORTED" != "true" ]]; then
+  echo "note: QBENCH_APPROVED_IMAGE_ID=$QBENCH_APPROVED_IMAGE_ID is set (legacy advisory only; no longer blocks)." >&2
+fi
+if [[ -n "${QBENCH_APPROVED_OS_ALLOWLIST:-}" ]]; then
+  echo "note: QBENCH_APPROVED_OS_ALLOWLIST=$QBENCH_APPROVED_OS_ALLOWLIST is set (legacy advisory only; not enforced)." >&2
+fi
+# Capability checks — fail only for demonstrated incompatibility:
+# 1) arch must be x86_64 or aarch64 (Node/Go binaries for Q-Bench are built for these)
+SUPPORTED_ARCHES="x86_64 aarch64"
+if ! echo " $SUPPORTED_ARCHES " | grep -q " $ARCH "; then
+  cat >&2 <<EOF
+error: incompatible architecture: $ARCH — supported: $SUPPORTED_ARCHES (Node/Go/Qdrant binaries for Q-Bench are not available for $ARCH).
+Remediation: provision an x86_64 VM (recommended) or provide $ARCH-compatible Node/Go binaries via QBENCH_APPROVED_* tarballs and re-run. Never reinstall Linux via this script.
+EOF
+  exit 1
+fi
+# 2) libc (glibc) version check — Node 18.17+/Go 1.26.4 require glibc >=2.28 (Rocky 8.10 has 2.28)
+LIBC_VER="unknown"
+if command -v ldd >/dev/null 2>&1; then LIBC_VER="$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || echo "unknown")"; fi
+if [[ "$LIBC_VER" != "unknown" ]]; then
+  if [[ "$(printf "%s\n%s\n" "$LIBC_VER" "2.28" | sort -V | head -n1)" == "$LIBC_VER" && "$LIBC_VER" != "2.28" ]]; then
     cat >&2 <<EOF
-error: unsupported OS: $OS_ID $OS_VERSION arch $ARCH — not in approved Nutanix VM image list ($QBENCH_APPROVED_OS_ALLOWLIST).
-Provisioning instruction: provision a VM from the Nutanix image catalog using one of the supported IDs in docs/VM_APPROVED_RUNTIMES.md (e.g., nutanix-rocky-9.4-x86_64-2026.2 or nutanix-rhel-9.4-x86_64-2026.2).
-Do not install or replace Linux; provision the correct image and re-run ./start.vm.sh.
-If your org uses a different approved build, set QBENCH_APPROVED_IMAGE_ID and QBENCH_APPROVED_OS_ALLOWLIST to the documented values and retry.
-See docs/VM_APPROVED_RUNTIMES.md for exact source configuration.
+error: incompatible libc: glibc $LIBC_VER detected (via ldd), but Node >=$REPO_NODE_MIN / Go >=$REPO_GO_MIN require glibc >=2.28 (Rocky 8.10 provides 2.28, Rocky 9.4 provides 2.34).
+Remediation: upgrade to a VM with glibc >=2.28 (Rocky 8.10+, RHEL 8.6+) or provide compatible statically-linked binaries via approved tarballs. Never reinstall Linux via this script.
 EOF
     exit 1
   fi
-  if [[ "$ARCH" != "x86_64" ]]; then
-    echo "warning: arch $ARCH detected — supported Nutanix VM images are x86_64; proceeding but verify with infra if $ARCH is intentional." >&2
-  fi
+  echo "Capability: glibc $LIBC_VER ok (>=2.28)"
+else
+  echo "note: ldd not found — skipping glibc version check; actual Node/Go execution will be validated." >&2
+fi
+# 3) untested image warning (includes Rocky 8.10 x86_64) — informational only
+KNOWN_TESTED="rocky:9.4 rhel:9.4 rocky:9 rhel:9"
+if ! echo " $KNOWN_TESTED " | grep -q " $OS_ID:$OS_VERSION " && ! echo " $KNOWN_TESTED " | grep -q " $OS_ID:${OS_VERSION%%.*} "; then
+  echo "warning: $OS_ID $OS_VERSION arch $ARCH is not in the tested list ($KNOWN_TESTED) — treating as untested, proceeding because runtime capabilities (arch/libc, tools, Node/Go, Docker, disk) will be validated. See docs/VM_APPROVED_RUNTIMES.md for tested images." >&2
+  # Example: rocky 8.10 x86_64 will hit this warning but continue when its glibc/tools pass.
 fi
 # Additional known-good marker: /data is expected on approved Nutanix VM image (if missing, warn not fail)
 if [[ ! -d "/data" ]]; then
