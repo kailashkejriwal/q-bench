@@ -742,7 +742,7 @@ df -h "${TMPDIR:-/tmp}" 2>/dev/null | tail -n1 || true
 echo "Installing UI dependencies (lockfile-backed: npm ci)..."
 if [[ -f "$ROOT/package-lock.json" ]]; then
   check_disk_space || exit 1
-  echo "Running: npm ci --prefix $ROOT (source: $ROOT/package-lock.json, cache $NPM_CONFIG_CACHE, as invoking user, never sudo)"
+  echo "Running: npm ci --prefix $ROOT (source: $ROOT/package-lock.json, cache ${NPM_CONFIG_CACHE:-}, as invoking user, never sudo)"
   if ((${#GIT_AS_USER_CMD[@]})); then "${GIT_AS_USER_CMD[@]}" env NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-}" npm ci --prefix "$ROOT"
   else (cd "$ROOT" && npm ci); fi
 else
