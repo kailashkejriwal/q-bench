@@ -1,0 +1,81 @@
+{
+  "schemaVersion": "1",
+  "qdrantVersion": "1.13.4",
+  "deploymentModes": [
+    { "id": "standalone", "label": "Standalone", "description": "Run the benchmark against a single Qdrant node on the benchmark host." },
+    { "id": "cluster", "label": "Cluster", "description": "Run the benchmark against a distributed Qdrant cluster.", "available": false, "unavailableReason": "Cluster deployments are not supported by this backend yet; use Standalone." }
+  ],
+  "queryTypes": [
+    { "id": "dense", "label": "Dense", "description": "Nearest-neighbour search over dense embeddings (HNSW)." },
+    { "id": "sparse", "label": "Sparse", "description": "Search over sparse vectors such as SPLADE or BM25 (inverted index)." },
+    { "id": "hybrid", "label": "Hybrid", "description": "Dense and sparse prefetch combined with a fusion step." }
+  ],
+  "filterModes": [
+    { "id": "unfiltered", "label": "Non-filtered", "description": "Pure vector search with no payload conditions." },
+    { "id": "filtered", "label": "Filtered", "description": "Search with payload filter conditions. Only datasets with filterable payloads are available." }
+  ],
+  "quantization": {
+    "techniques": [
+      {
+        "id": "scalar",
+        "label": "Scalar (int8)",
+        "description": "Compresses each float32 component to int8. ~4x memory reduction with small accuracy loss.",
+        "minQdrantVersion": "1.1.0",
+        "appliesTo": ["dense", "hybrid"],
+        "options": [
+          { "key": "quantile", "label": "Quantile", "description": "Fraction of values used to compute quantization bounds; trims outliers.", "type": "number", "min": 0.5, "max": 1, "step": 0.01, "default": 0.99 },
+          { "key": "always_ram", "label": "Pin quantized vectors in RAM", "description": "Maps to Qdrant's quantization always_ram. Keeps quantized vectors resident in RAM while originals may live on disk.", "type": "boolean", "default": false }
+        ]
+      },
+      {
+        "id": "product",
+        "label": "Product",
+        "description": "Splits vectors into sub-vectors encoded with codebooks. Highest compression, larger accuracy loss.",
+        "minQdrantVersion": "1.2.0",
+        "appliesTo": ["dense", "hybrid"],
+        "options": [
+          {
+            "key": "compression", "label": "Compression ratio", "description": "Higher ratios use less memory but reduce accuracy.", "type": "enum",
+            "options": [
+              { "value": "x4", "label": "x4" }, { "value": "x8", "label": "x8" }, { "value": "x16", "label": "x16" },
+              { "value": "x32", "label": "x32" }, { "value": "x64", "label": "x64" }
+            ],
+            "default": "x16"
+          },
+          { "key": "always_ram", "label": "Pin quantized vectors in RAM", "description": "Maps to Qdrant's quantization always_ram. Keeps quantized vectors resident in RAM while originals may live on disk.", "type": "boolean", "default": false }
+        ]
+      },
+      {
+        "id": "binary",
+        "label": "Binary",
+        "description": "One bit per dimension. ~32x reduction; works best on high-dimensional embeddings.",
+        "minQdrantVersion": "1.5.0",
+        "appliesTo": ["dense", "hybrid"],
+        "options": [
+          { "key": "always_ram", "label": "Pin quantized vectors in RAM", "description": "Maps to Qdrant's quantization always_ram. Keeps quantized vectors resident in RAM while originals may live on disk.", "type": "boolean", "default": false }
+        ]
+      }
+    ]
+  },
+  "index": {
+    "payloadIndex": { "requiredWhenFiltered": false },
+    "params": [
+      { "key": "m", "label": "m", "description": "Edges per node in the HNSW graph. Higher improves recall at the cost of memory and build time.", "type": "integer", "min": 4, "max": 128, "default": 16, "appliesTo": ["dense", "hybrid"] },
+      { "key": "ef_construct", "label": "ef_construct", "description": "Candidate list size while building the graph. Higher improves graph quality but slows indexing.", "type": "integer", "min": 4, "max": 1024, "default": 100, "appliesTo": ["dense", "hybrid"] },
+      { "key": "full_scan_threshold", "label": "full_scan_threshold (KB)", "description": "Segments smaller than this use a full scan instead of HNSW.", "type": "integer", "min": 0, "max": 100000, "default": 10000, "appliesTo": ["dense", "hybrid"] },
+      { "key": "hnsw_on_disk", "label": "Store HNSW graph on disk", "description": "Keeps the HNSW index on disk (mmap) instead of in RAM.", "type": "boolean", "default": false, "appliesTo": ["dense", "hybrid"] },
+      { "key": "sparse_on_disk", "label": "Store sparse index on disk", "description": "Keeps the sparse inverted index on disk (mmap) instead of in RAM.", "type": "boolean", "default": false, "appliesTo": ["sparse", "hybrid"] }
+    ]
+  },
+  "query": {
+    "params": [
+      { "key": "top_k", "label": "top_k", "description": "Number of results returned per query. Recall/NDCG need top_k no larger than the dataset's ground-truth depth.", "type": "integer", "min": 1, "max": 1000, "default": 10 },
+      { "key": "hnsw_ef", "label": "hnsw_ef", "description": "Search-time candidate list size. Higher improves recall but increases latency.", "type": "integer", "min": 1, "max": 4096, "default": 128, "appliesTo": ["dense", "hybrid"] },
+      { "key": "exact", "label": "Exact search", "description": "Bypass the index and run a full scan. Useful as a ground-truth baseline.", "type": "boolean", "default": false, "appliesTo": ["dense", "hybrid"] },
+      { "key": "prefetch_limit", "label": "Prefetch limit", "description": "Candidates fetched from each of the dense and sparse branches before fusion.", "type": "integer", "min": 1, "max": 10000, "default": 100, "appliesTo": ["hybrid"] },
+      { "key": "fusion", "label": "Fusion method", "description": "How dense and sparse results are combined.", "type": "enum", "options": [{ "value": "rrf", "label": "Reciprocal Rank Fusion (RRF)" }, { "value": "dbsf", "label": "Distribution-Based Score Fusion (DBSF)" }], "default": "rrf", "appliesTo": ["hybrid"] },
+      { "key": "quantization_rescore", "label": "Rescore with original vectors", "description": "Re-rank quantized candidates using full-precision vectors.", "type": "boolean", "default": true, "appliesTo": ["dense", "hybrid"], "requiresQuantization": true },
+      { "key": "quantization_oversampling", "label": "Oversampling", "description": "Fetch top_k × oversampling quantized candidates before rescoring.", "type": "number", "min": 1, "max": 10, "step": 0.1, "default": 1, "appliesTo": ["dense", "hybrid"], "requiresQuantization": true }
+    ]
+  }
+}

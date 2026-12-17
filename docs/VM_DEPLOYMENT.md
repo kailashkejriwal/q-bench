@@ -1,0 +1,108 @@
+# Q-Bench VM Deployment — `https://<VM>:3000` single origin
+
+Production mode serves the Next.js UI and Go API through one TLS-terminated origin on port `3000`. Browser requests use relative `/api/v1` (no CORS, no `localhost` in bundle). Go and Next listen only on loopback (`127.0.0.1:3001` UI, `127.0.0.1:8080` API); only the proxy is on the VM network.
+
+```
+Browser https://vm:3000
+  → :3000 TLS proxy (scripts/vm-proxy.mjs or nginx, proxy_buffering off)
+      ├─ /             → 127.0.0.1:3001 (next start)
+      ├─ /api/v1/*     → 127.0.0.1:8080 (Go) — same for /healthz
+      └─ SSE /api/v1/runs/{id}/events streams without buffering
+Qdrant: per-run ephemeral container qbench-<runId> on anon volume, removed after run (v1.13.4 pinned).
+Data: QBENCH_DATA_DIR outside repo (default /var/lib/qbench, fallback $HOME/qbench-data) — datasets/runs persist across restarts/clones.
+```
+
+## Prerequisites — must be supplied before org-wide use
+
+- **Approved Nutanix Linux VM image:** exact image name, distro, version, arch, package manager, service manager. `start.vm.sh` verifies Linux and tools; on unsupported OS it fails with instructions rather than guessing. Until the image is supplied, OS bootstrap is generic.
+- **Network:** routable VM address/DNS from authorized users; NIC, firewall/security policy, NAT/port-forward configured by VM/network admin (`start.vm.sh` cannot configure Prism/upstream). Open inbound TCP `3000` only to Nutanix network/VPN or identity allowlist.
+- **TLS:** browser-trusted cert+key for `https://<VM>:3000`. If users use raw IP, cert must contain IP as SAN; otherwise use internal DNS. Self-signed pilot cert is generated with SAN for discovered host/IP if `openssl` is present and no cert exists — replace with trusted cert for org use. Plain HTTP is for isolated local dev only; never org-wide.
+- **Auth:** corporate SSO/auth mechanism or, for restricted pilot, VPN/allowlist. NuToken is for NAI inference only, not Q-Bench login. Until SSO is integrated, deployment is pilot-only, not org-wide.
+- **Outbound NAI:** VM can resolve and TLS to `https://tokens.corp.nutanix.com/enterpriseai/gateway/v1`; respect `HTTPS_PROXY`/`SSL_CERT_FILE`, never disable verification.
+
+## One-command start
+
+```bash
+git clone <repo> && cd q-bench
+./start.vm.sh            # build + start, print https://<VM>:3000
+./start.vm.sh --dry-run  # preflight only
+```
+
+What it does idempotently (safe to re-run, never deletes datasets/reports):
+1. Detect OS/version/arch and permissions.
+2. Check tools: `git`, `node` (≥18, ≥20.9 recommended), `npm`, `go` (from `go.mod` 1.26.4), `docker`, `curl`, port tool (`ss`/`lsof`/`netstat`/`fuser`), `openssl` for TLS. Missing → actionable install instructions from approved sources only.
+3. `npm ci` (reproducible) + `npm run build` (not `next dev`) with `NEXT_PUBLIC_BENCH_API_BASE=/api/v1` (relative), `go build -o backend/bin/qbench-server`.
+4. Create `QBENCH_DATA_DIR` (`/var/lib/qbench` if writable else `$HOME/qbench-data`; override with `QBENCH_DATA_DIR`) and `logs` with safe permissions.
+5. Verify ports free (`3000`, `3001`, `8080`), `docker info`, `qdrant/qdrant:v1.13.4` present or pull from approved registry.
+6. TLS: use `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` if set; else generate self-signed with SAN for discovered host/IP (pilot only).
+7. Start `qbench-backend` (`QBENCH_ADDR=127.0.0.1:8080`, `QBENCH_CORS_ORIGINS` includes `QBENCH_PUBLIC_ORIGIN`), `qbench-ui` (`127.0.0.1:3001`), `qbench-proxy` (`:3000` HTTPS if cert else HTTP) via systemd if available (root + `/run/systemd/system`) else nohup pidfiles surviving SSH exit.
+8. Health checks: `127.0.0.1:8080/healthz` + `127.0.0.1:3001` + `https://<VM>:3000/healthz` and `/api/v1/schema` via proxy; print URL, status, log locations. No secrets printed.
+
+## Lifecycle
+
+```bash
+./status.vm.sh   # systemd or pid status + ports + health + docker + disk
+./logs.vm.sh     # journalctl or tail -F logs/*.log (redacts Authorization/Cookie/X-NuToken)
+./stop.vm.sh     # stop all (idempotent)
+```
+
+Restart/upgrade is non-destructive: code rebuild keeps `QBENCH_DATA_DIR/datasets` (verified cache, resumable via `manifest.json`) and `runs/{id}/spec.json state.json events.jsonl report.json` (crash-nonterminal marked failed, containers `qbench.managed=true` removed on boot).
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QBENCH_PUBLIC_ORIGIN` | `https://<discoveredHost>:3000` | Public origin for browser/CORS (must be https for org use). Set explicitly for DNS/ IP. Validated as https://… |
+| `QBENCH_PUBLIC_PORT` | `3000` | Proxy listen port |
+| `QBENCH_ADDR` | `127.0.0.1:8080` | Go listen (loopback only behind proxy; never `0.0.0.0:8080` when proxied) |
+| `QBENCH_DATA_DIR` | `/var/lib/qbench` → `~/qbench-data` → `./data` | Persistent datasets/runs/logs outside clone |
+| `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` | `$DATA_DIR/certs/tls.crt/.key` | Trusted cert+key; if missing, self-signed pilot cert generated |
+| `QBENCH_CORS_ORIGINS` | `$PUBLIC_ORIGIN` | Browser origins allowed (never `*` with cookies) |
+| `QBENCH_MAX_CONCURRENT_RUNS` | `1` | Concurrent heavy runs queued; 409/429 beyond limit |
+| `QBENCH_LLM_ENABLED` | `false` | Live NAI only when approved non-secret gateway/model configured |
+| `QBENCH_LLM_API_BASE` | `https://tokens.corp.nutanix.com/enterpriseai/gateway/v1` | Gateway (must be https) |
+| `QBENCH_LLM_MODEL` | `muse-spark-816b` | Default model if user has it and in reviewed list |
+| `QBENCH_SSO_ENABLED` | unset | Pilot = VPN allowlist; set when corporate SSO integrated |
+
+All `QBENCH_*` are passed to backend; NuToken stays per-user via `POST /api/v1/auth/session` → HttpOnly Secure `qbench_session` cookie (memory-only, idle 30m absolute 8h), never in env/files/logs/prompts/reports. Access control before protected UI/API; runs owned by authenticated user (default per-user visibility).
+
+## Local development
+
+Mac/localhost remains `./start.local.sh` (`next dev` on `3000`, `localhost:8080` direct, foregrounded Go). `./start.sh` is a wrapper: Darwin → `start.local.sh`, Linux → `start.vm.sh` (documented), prefer explicit script.
+
+## Verification (second machine, not localhost on VM)
+
+```bash
+# From authorized laptop on Nutanix network/VPN:
+curl -k https://<VM>:3000/healthz
+curl -k https://<VM>:3000/api/v1/schema | jq .qdrantVersion
+curl -k https://<VM>:3000/api/v1/datasets | jq length
+# SSE streams through proxy without buffering (no 5s delays):
+curl -k --no-buffer https://<VM>:3000/api/v1/runs/<id>/events
+# Backend not directly reachable:
+curl http://<VM>:8080/healthz  # should refuse (loopback only)
+ss -ltnp | grep qbenc  # only 3000 on 0.0.0.0, 3001/8080 on 127.0.0.1
+```
+
+## Troubleshooting
+
+- **Port in use:** `lsof -i :3000` or `ss -ltnp sport = :3000`; set `QBENCH_PUBLIC_PORT`.
+- **Health fails:** `cat $LOG_DIR/backend.log $LOG_DIR/ui.log $LOG_DIR/proxy.log`; `docker info`; `df -h $QBENCH_DATA_DIR`.
+- **CORS errors:** browser console Origin `https://<VM>:3000` must match `QBENCH_PUBLIC_ORIGIN` / `QBENCH_CORS_ORIGINS`; never `*` with `credentials:include`.
+- **TLS browser warning:** self-signed pilot cert — `curl -k` works but browser warns; provision trusted cert with IP/DNS SAN.
+- **NAI disabled/unavailable/invalid token:** UI shows `mode: disabled|live`, gateway unreachable, or `invalid_token`; check `QBENCH_LLM_ENABLED`/`QBENCH_LLM_API_BASE` and per-user `POST /api/v1/auth/session` (401/403 → re-enter NuToken).
+- **Firewall/NAT:** `start.vm.sh` cannot configure Prism/upstream; admin must allow `3000` inbound to VM.
+- **Qdrant pull fails:** check registry, `docker pull qdrant/qdrant:v1.13.4`, disk space (`df -h`).
+
+## Security notes
+
+- Proxy `proxy_buffering off`, `proxy_read_timeout 3600s` for SSE; `Vary: Origin`, `Allow-Credentials: true`.
+- Backend/UI never on public interface; `DOCKER_HOST` never TCP; Docker socket group only to `qbench`.
+- Logs redact `Authorization`, `Cookie: qbench_session`, `X-NuToken`, bodies, prompts.
+- `healthz` never discloses credentials.
+
+## Out of scope
+
+- Supporting every Linux distro first release; PRD target is standard Nutanix VM image once exact version supplied.
+- Prism networking, enterprise firewalls, NAT, DNS, cert, SSO provisioning automation.
+- Remote benchmark workers; multi-VM/HA; durable NuToken storage or shared service token.

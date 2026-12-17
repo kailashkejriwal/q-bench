@@ -1,0 +1,397 @@
+import type { BenchmarkSchema, Dataset } from "@/lib/types";
+
+/**
+ * Frontend-only mock catalog used when the Go backend is not running
+ * (NEXT_PUBLIC_BENCH_API_BASE is unset, so API_BASE falls back to /api/mock).
+ * Served by app/api/mock/datasets/* via withMockLocal() — see lib/mock/downloads.ts
+ * for synthetic download progress and lib/api.ts:13 for the IS_MOCK switch.
+ *
+ * This intentionally diverges from backend/config/catalog.json: the backend catalog
+ * is the production source of truth (verified archives with URL/size/checksum/groundTruth
+ * checked by datasets.Inspect), while this mock includes synthetic/future datasets
+ * (sparse, hybrid, glove, deep-image) for UI development. Keep real entries in sync
+ * when adding production datasets; sparse/hybrid entries here have no backend counterpart
+ * yet. Both catalogs are sorted by vectorCount ascending, then estimated download size
+ * ascending (see backend/config/catalog.json for the canonical order).
+ */
+
+const alwaysRam = {
+  key: "always_ram",
+  label: "Pin quantized vectors in RAM",
+  description:
+    "Maps to Qdrant's quantization `always_ram`. Keeps quantized vectors resident in RAM while originals may live on disk.",
+  type: "boolean",
+  default: false,
+} as const;
+
+export const mockSchema: BenchmarkSchema = {
+  schemaVersion: "1",
+  qdrantVersion: "1.13.4",
+  deploymentModes: [
+    { id: "standalone", label: "Standalone", description: "Run the benchmark against a single Qdrant node." },
+    {
+      id: "cluster",
+      label: "Cluster",
+      description: "Run the benchmark against a distributed Qdrant cluster. You'll set the collection's shards and replicas next.",
+    },
+  ],
+  queryTypes: [
+    { id: "dense", label: "Dense", description: "Nearest-neighbour search over dense embeddings (HNSW)." },
+    { id: "sparse", label: "Sparse", description: "Search over sparse vectors such as SPLADE or BM25 (inverted index)." },
+    { id: "hybrid", label: "Hybrid", description: "Dense and sparse prefetch combined with a fusion step." },
+  ],
+  filterModes: [
+    { id: "unfiltered", label: "Non-filtered", description: "Pure vector search with no payload conditions." },
+    {
+      id: "filtered",
+      label: "Filtered",
+      description: "Search with payload filter conditions. Only datasets with filterable payloads are available.",
+    },
+  ],
+  quantization: {
+    techniques: [
+      {
+        id: "scalar",
+        label: "Scalar (int8)",
+        description: "Compresses each float32 component to int8. ~4x memory reduction with small accuracy loss.",
+        minQdrantVersion: "1.1.0",
+        appliesTo: ["dense", "hybrid"],
+        options: [
+          {
+            key: "quantile",
+            label: "Quantile",
+            description: "Fraction of values used to compute quantization bounds; trims outliers.",
+            type: "number",
+            min: 0.5,
+            max: 1,
+            step: 0.01,
+            default: 0.99,
+          },
+          alwaysRam,
+        ],
+      },
+      {
+        id: "product",
+        label: "Product",
+        description: "Splits vectors into sub-vectors encoded with codebooks. Highest compression, larger accuracy loss.",
+        minQdrantVersion: "1.2.0",
+        appliesTo: ["dense", "hybrid"],
+        options: [
+          {
+            key: "compression",
+            label: "Compression ratio",
+            description: "Higher ratios use less memory but reduce accuracy.",
+            type: "enum",
+            options: [
+              { value: "x4", label: "x4" },
+              { value: "x8", label: "x8" },
+              { value: "x16", label: "x16" },
+              { value: "x32", label: "x32" },
+              { value: "x64", label: "x64" },
+            ],
+            default: "x16",
+          },
+          alwaysRam,
+        ],
+      },
+      {
+        id: "binary",
+        label: "Binary",
+        description: "One bit per dimension. ~32x reduction; works best on high-dimensional embeddings.",
+        minQdrantVersion: "1.5.0",
+        appliesTo: ["dense", "hybrid"],
+        options: [alwaysRam],
+      },
+      {
+        id: "binary_2bit",
+        label: "Binary (2-bit)",
+        description: "Two bits per dimension for better accuracy than 1-bit binary.",
+        minQdrantVersion: "1.15.0",
+        appliesTo: ["dense", "hybrid"],
+        options: [alwaysRam],
+      },
+    ],
+  },
+  index: {
+    payloadIndex: { requiredWhenFiltered: false },
+    params: [
+      {
+        key: "m",
+        label: "m",
+        description: "Edges per node in the HNSW graph. Higher improves recall at the cost of memory and build time.",
+        type: "integer",
+        min: 4,
+        max: 128,
+        default: 16,
+        appliesTo: ["dense", "hybrid"],
+      },
+      {
+        key: "ef_construct",
+        label: "ef_construct",
+        description: "Candidate list size while building the graph. Higher improves graph quality but slows indexing.",
+        type: "integer",
+        min: 4,
+        max: 1024,
+        default: 100,
+        appliesTo: ["dense", "hybrid"],
+      },
+      {
+        key: "full_scan_threshold",
+        label: "full_scan_threshold (KB)",
+        description: "Segments smaller than this use a full scan instead of HNSW.",
+        type: "integer",
+        min: 0,
+        max: 100000,
+        default: 10000,
+        appliesTo: ["dense", "hybrid"],
+      },
+      {
+        key: "hnsw_on_disk",
+        label: "Store HNSW graph on disk",
+        description: "Keeps the HNSW index on disk (mmap) instead of in RAM.",
+        type: "boolean",
+        default: false,
+        appliesTo: ["dense", "hybrid"],
+      },
+      {
+        key: "sparse_on_disk",
+        label: "Store sparse index on disk",
+        description: "Keeps the sparse inverted index on disk (mmap) instead of in RAM.",
+        type: "boolean",
+        default: false,
+        appliesTo: ["sparse", "hybrid"],
+      },
+    ],
+  },
+  query: {
+    params: [
+      {
+        key: "top_k",
+        label: "top_k",
+        description: "Number of results returned per query.",
+        type: "integer",
+        min: 1,
+        max: 1000,
+        default: 10,
+      },
+      {
+        key: "hnsw_ef",
+        label: "hnsw_ef",
+        description: "Search-time candidate list size. Higher improves recall but increases latency.",
+        type: "integer",
+        min: 1,
+        max: 4096,
+        default: 128,
+        appliesTo: ["dense", "hybrid"],
+      },
+      {
+        key: "exact",
+        label: "Exact search",
+        description: "Bypass the index and run a full scan. Useful as a ground-truth baseline.",
+        type: "boolean",
+        default: false,
+        appliesTo: ["dense", "hybrid"],
+      },
+      {
+        key: "prefetch_limit",
+        label: "Prefetch limit",
+        description: "Candidates fetched from each of the dense and sparse branches before fusion.",
+        type: "integer",
+        min: 1,
+        max: 10000,
+        default: 100,
+        appliesTo: ["hybrid"],
+      },
+      {
+        key: "fusion",
+        label: "Fusion method",
+        description: "How dense and sparse results are combined.",
+        type: "enum",
+        options: [
+          { value: "rrf", label: "Reciprocal Rank Fusion (RRF)" },
+          { value: "dbsf", label: "Distribution-Based Score Fusion (DBSF)" },
+        ],
+        default: "rrf",
+        appliesTo: ["hybrid"],
+      },
+      {
+        key: "quantization_rescore",
+        label: "Rescore with original vectors",
+        description: "Re-rank quantized candidates using full-precision vectors.",
+        type: "boolean",
+        default: true,
+        appliesTo: ["dense", "hybrid"],
+        requiresQuantization: true,
+      },
+      {
+        key: "quantization_oversampling",
+        label: "Oversampling",
+        description: "Fetch top_k × oversampling quantized candidates before rescoring.",
+        type: "number",
+        min: 1,
+        max: 10,
+        step: 0.1,
+        default: 1,
+        appliesTo: ["dense", "hybrid"],
+        requiresQuantization: true,
+      },
+    ],
+  },
+};
+
+export const mockDatasets: Dataset[] = [
+  // Sorted by vectorCount ascending, then estimated download size ascending
+  // (vectorCount * dims * 4 — see lib/mock/downloads.ts:mockDownloadSize).
+  {
+    id: "cohere-wiki-100k-768-angular",
+    name: "cohere-wiki-100K-768-angular",
+    description: "99,999 Wikipedia passages with Cohere embeddings (768-d). Unfiltered — the smallest unfiltered dataset for quick runs.",
+    vectorCount: 99_999,
+    vectors: [{ name: "default", kind: "dense", dimensions: 768, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: false,
+    payloadFields: [],
+    supportedQuantization: ["scalar", "product", "binary", "binary_2bit"],
+  },
+  {
+    id: "laion-small-clip-100k-512-angular-filters",
+    name: "laion-small-clip-100K-512-angular-filters",
+    description: "LAION image-caption CLIP embeddings (512-d, float16) with similarity-score range filters. Smallest filtered dataset (120 MB).",
+    vectorCount: 100_000,
+    vectors: [{ name: "default", kind: "dense", dimensions: 512, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: true,
+    payloadFields: [{ name: "similarity", type: "float", filterable: true }],
+    supportedQuantization: ["scalar", "product", "binary", "binary_2bit"],
+  },
+  {
+    id: "dbpedia-openai-100k-1536",
+    name: "dbpedia-openai-100K-1536-angular",
+    description: "DBpedia entities embedded with OpenAI text-embedding-ada-002.",
+    vectorCount: 100_000,
+    vectors: [{ name: "dense", kind: "dense", dimensions: 1536, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: false,
+    payloadFields: [],
+    supportedQuantization: ["scalar", "product", "binary", "binary_2bit"],
+  },
+  {
+    id: "h-and-m-2048-angular-filters",
+    name: "h-and-m-2048-angular-filters",
+    description: "H&M product image embeddings with catalog metadata.",
+    vectorCount: 105_542,
+    vectors: [{ name: "dense", kind: "dense", dimensions: 2048, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: true,
+    payloadFields: [
+      { name: "product_type_name", type: "keyword", filterable: true },
+      { name: "colour_group_name", type: "keyword", filterable: true },
+      { name: "department_name", type: "keyword", filterable: true },
+      { name: "price", type: "float", filterable: true },
+      { name: "detail_desc", type: "text", filterable: false },
+    ],
+    supportedQuantization: ["scalar", "product", "binary", "binary_2bit"],
+  },
+  {
+    id: "arxiv-bm25-300k-filters",
+    name: "arxiv-bm25-300K-filters",
+    description: "arXiv abstracts with BM25 sparse vectors and category metadata.",
+    vectorCount: 300_000,
+    vectors: [{ name: "bm25", kind: "sparse" }],
+    supportedQueryTypes: ["sparse"],
+    supportsFiltering: true,
+    payloadFields: [
+      { name: "category", type: "keyword", filterable: true },
+      { name: "published", type: "datetime", filterable: true },
+    ],
+    supportedQuantization: [],
+  },
+  {
+    id: "msmarco-splade-500k",
+    name: "msmarco-splade-500K",
+    description: "MS MARCO passages encoded with SPLADE++.",
+    vectorCount: 500_000,
+    vectors: [{ name: "sparse", kind: "sparse" }],
+    supportedQueryTypes: ["sparse"],
+    supportsFiltering: false,
+    payloadFields: [],
+    supportedQuantization: [],
+  },
+  {
+    id: "msmarco-hybrid-384-500k",
+    name: "msmarco-hybrid-384-500K",
+    description: "MS MARCO passages with all-MiniLM-L6-v2 dense and SPLADE++ sparse vectors.",
+    vectorCount: 500_000,
+    vectors: [
+      { name: "dense", kind: "dense", dimensions: 384, distance: "Cosine" },
+      { name: "sparse", kind: "sparse" },
+    ],
+    supportedQueryTypes: ["dense", "sparse", "hybrid"],
+    supportsFiltering: false,
+    payloadFields: [],
+    supportedQuantization: ["scalar", "product", "binary"],
+  },
+  {
+    id: "deep-image-96-angular",
+    name: "deep-image-96-angular",
+    description: "Deep1B image descriptors (1M subset).",
+    vectorCount: 1_000_000,
+    vectors: [{ name: "dense", kind: "dense", dimensions: 96, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: false,
+    payloadFields: [],
+    supportedQuantization: ["scalar", "product"],
+  },
+  {
+    id: "random-match-keyword-100-angular-filters",
+    name: "random-match-keyword-100-angular-filters",
+    description: "Synthetic vectors with keyword match conditions.",
+    vectorCount: 1_000_000,
+    vectors: [{ name: "dense", kind: "dense", dimensions: 100, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: true,
+    payloadFields: [{ name: "a", type: "keyword", filterable: true }],
+    supportedQuantization: ["scalar", "product"],
+  },
+  {
+    id: "random-range-100-angular-filters",
+    name: "random-range-100-angular-filters",
+    description: "Synthetic vectors with numeric range conditions.",
+    vectorCount: 1_000_000,
+    vectors: [{ name: "dense", kind: "dense", dimensions: 100, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: true,
+    payloadFields: [{ name: "a", type: "float", filterable: true }],
+    supportedQuantization: ["scalar", "product"],
+  },
+  {
+    id: "wiki-hybrid-768-1m-filters",
+    name: "wiki-hybrid-768-1M-filters",
+    description: "Wikipedia paragraphs with dense (768d) and BM25 sparse vectors plus article metadata.",
+    vectorCount: 1_000_000,
+    vectors: [
+      { name: "dense", kind: "dense", dimensions: 768, distance: "Dot" },
+      { name: "bm25", kind: "sparse" },
+    ],
+    supportedQueryTypes: ["dense", "sparse", "hybrid"],
+    supportsFiltering: true,
+    payloadFields: [
+      { name: "language", type: "keyword", filterable: true },
+      { name: "views", type: "integer", filterable: true },
+      { name: "location", type: "geo", filterable: true },
+      { name: "title", type: "text", filterable: false },
+    ],
+    supportedQuantization: ["scalar", "product", "binary", "binary_2bit"],
+  },
+  {
+    id: "glove-100-angular",
+    name: "glove-100-angular",
+    description: "GloVe word vectors.",
+    vectorCount: 1_183_514,
+    vectors: [{ name: "dense", kind: "dense", dimensions: 100, distance: "Cosine" }],
+    supportedQueryTypes: ["dense"],
+    supportsFiltering: false,
+    payloadFields: [],
+    supportedQuantization: ["scalar", "product"],
+  },
+];

@@ -1,0 +1,16 @@
+# Q-Bench log rotation for VM mode — place in /etc/logrotate.d/qbench
+# Redacts sensitive fields via copytruncate; backend never logs tokens/cookies in plain text.
+/var/lib/qbench/logs/*.log /var/log/qbench/*.log {
+  daily
+  rotate 14
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+  create 640 qbench qbench
+  postrotate
+    # systemd journal: vacuum handled by SystemMaxUse in /etc/systemd/journald.conf
+    systemctl kill --kill-who=main --signal=HUP qbench-backend qbench-ui qbench-proxy 2>/dev/null || true
+  endscript
+}

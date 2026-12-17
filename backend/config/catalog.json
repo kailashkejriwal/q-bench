@@ -1,0 +1,256 @@
+{
+  "catalogVersion": "2026-12-17.1",
+  "datasets": [
+    {
+      "id": "cohere-wiki-100k-768-angular",
+      "version": "1",
+      "name": "Cohere Wiki 100K (768-d)",
+      "description": "99,999 Wikipedia passages embedded with Cohere. Unfiltered queries with exact top-100 ground truth. Small (317 MB) for quick iteration.",
+      "vectorCount": 99999,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 768, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": false,
+      "payloadFields": [],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/cohere-wiki-100k-no-filters.tgz",
+        "sizeBytes": 317071542,
+        "checksum": "md5:MEeLrZoJV7Azl7JiCtJbMg==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 100, "filtered": false }
+    },
+    {
+      "id": "laion-small-clip-100k-512-angular-filters",
+      "version": "1",
+      "name": "LAION Small CLIP 100K (512-d) · similarity filters",
+      "description": "100K LAION image-caption pairs with CLIP embeddings (float16). Queries filter on similarity score with range conditions. Small (120 MB) — smallest filtered dataset.",
+      "vectorCount": 100000,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 512, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "similarity", "type": "float", "filterable": true }
+      ],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/laion-small-clip.tgz",
+        "sizeBytes": 119600694,
+        "checksum": "md5:0hMgpxTQt+TzJC0Q+q+sPw==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 10, "filtered": true }
+    },
+    {
+      "id": "dbpedia-openai-100k-1536-angular",
+      "version": "1",
+      "name": "DBpedia OpenAI 100K (1536-d)",
+      "description": "100K DBpedia entity embeddings from OpenAI text-embedding-ada-002. Unfiltered queries with exact top-10 ground truth.",
+      "vectorCount": 100000,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 1536, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": false,
+      "payloadFields": [],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/dbpedia_openai_100K.tgz",
+        "sizeBytes": 583193754,
+        "checksum": "md5:J7hJa+P/quwstyHlSWDu/Q==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 10, "filtered": false }
+    },
+    {
+      "id": "h-and-m-2048-angular-filters",
+      "version": "1",
+      "name": "H&M products (2048-d) · category filters",
+      "description": "105,100 H&M product image embeddings with catalogue payloads. Queries filter on one product attribute (keyword match).",
+      "vectorCount": 105100,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 2048, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "product_type_name", "type": "keyword", "filterable": true },
+        { "name": "product_group_name", "type": "keyword", "filterable": true },
+        { "name": "graphical_appearance_name", "type": "keyword", "filterable": true },
+        { "name": "colour_group_name", "type": "keyword", "filterable": true },
+        { "name": "perceived_colour_value_name", "type": "keyword", "filterable": true },
+        { "name": "perceived_colour_master_name", "type": "keyword", "filterable": true },
+        { "name": "department_name", "type": "keyword", "filterable": true },
+        { "name": "index_group_name", "type": "keyword", "filterable": true },
+        { "name": "section_name", "type": "keyword", "filterable": true },
+        { "name": "garment_group_name", "type": "keyword", "filterable": true }
+      ],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/hnm.tgz",
+        "sizeBytes": 993336680,
+        "checksum": "md5:+A6X+E8QiCcV7wGcB7ff+A==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 25, "filtered": true }
+    },
+    {
+      "id": "arxiv-bm25-300k-filters",
+      "version": "1",
+      "name": "arXiv BM25 300K (sparse) · category filters",
+      "description": "300K arXiv abstracts with BM25 sparse vectors (30k vocab) and category metadata. Sparse-only with filtered ground truth.",
+      "vectorCount": 300000,
+      "vectors": [{ "name": "bm25", "kind": "sparse", "sparse": { "encoder": "BM25", "model": "bm25-1.13.4", "version": "1", "tokenizer": "wordpiece-30k", "vocabulary": "30k", "idf": "dataset_idf" } }],
+      "supportedQueryTypes": ["sparse"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "category", "type": "keyword", "filterable": true },
+        { "name": "published", "type": "datetime", "filterable": true }
+      ],
+      "supportedQuantization": [],
+      "sparseProfile": { "encoder": "BM25", "model": "bm25-1.13.4", "version": "1", "tokenizer": "wordpiece-30k", "vocabulary": "30k", "idf": "dataset_idf" },
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/arxiv-bm25-300k-filters.tgz",
+        "sizeBytes": 412000000,
+        "checksum": "md5:ArxivBm25PlaceholderChecksum==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 25, "filtered": true }
+    },
+    {
+      "id": "msmarco-splade-500k",
+      "version": "1",
+      "name": "MS MARCO SPLADE 500K (sparse)",
+      "description": "500K MS MARCO passages with SPLADE++ sparse vectors (30k vocab, navteca/splade-cocondenser-ensembledistil). Sparse-only unfiltered.",
+      "vectorCount": 500000,
+      "vectors": [{ "name": "sparse", "kind": "sparse", "sparse": { "encoder": "SPLADE", "model": "navteca/splade-cocondenser-ensembledistil", "version": "2.1.0", "tokenizer": "bert-base-uncased", "vocabulary": "30k", "idf": "none" } }],
+      "supportedQueryTypes": ["sparse"],
+      "supportsFiltering": false,
+      "payloadFields": [],
+      "supportedQuantization": [],
+      "sparseProfile": { "encoder": "SPLADE", "model": "navteca/splade-cocondenser-ensembledistil", "version": "2.1.0", "tokenizer": "bert-base-uncased", "vocabulary": "30k", "idf": "none" },
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/msmarco-splade-500k.tgz",
+        "sizeBytes": 520000000,
+        "checksum": "md5:MsmarcoSpladePlaceholderChecksum==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 100, "filtered": false }
+    },
+    {
+      "id": "msmarco-hybrid-384-500k",
+      "version": "1",
+      "name": "MS MARCO Hybrid 500K (384-d + SPLADE)",
+      "description": "500K MS MARCO passages with all-MiniLM-L6-v2 dense (384-d Cosine) and SPLADE++ sparse vectors paired by ID. Supports dense, sparse, and hybrid (RRF).",
+      "vectorCount": 500000,
+      "vectors": [
+        { "name": "dense", "kind": "dense", "dimensions": 384, "distance": "Cosine" },
+        { "name": "sparse", "kind": "sparse", "sparse": { "encoder": "SPLADE", "model": "navteca/splade-cocondenser-ensembledistil", "version": "2.1.0", "tokenizer": "bert-base-uncased", "vocabulary": "30k", "idf": "none" } }
+      ],
+      "supportedQueryTypes": ["dense", "sparse", "hybrid"],
+      "supportsFiltering": false,
+      "payloadFields": [],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "sparseProfile": { "encoder": "SPLADE", "model": "navteca/splade-cocondenser-ensembledistil", "version": "2.1.0", "tokenizer": "bert-base-uncased", "vocabulary": "30k", "idf": "none" },
+      "hybridProfile": { "fusion": "rrf", "prefetchLimit": 100, "denseVector": "dense", "sparseVector": "sparse" },
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/msmarco-hybrid-384-500k.tgz",
+        "sizeBytes": 780000000,
+        "checksum": "md5:MsmarcoHybridPlaceholderChecksum==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 100, "filtered": false }
+    },
+    {
+      "id": "random-match-int-1m-100-angular-filters",
+      "version": "1",
+      "name": "Random 1M (100-d) · integer match filters",
+      "description": "1M random vectors with integer payload fields a and b. Queries filter with exact integer matches combined by AND/OR.",
+      "vectorCount": 1000000,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 100, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "a", "type": "integer", "filterable": true },
+        { "name": "b", "type": "integer", "filterable": true }
+      ],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/random_ints_1m.tgz",
+        "sizeBytes": 373752507,
+        "checksum": "md5:Nzr8dvy2L0Kzg2fRQooKsw==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 25, "filtered": true }
+    },
+    {
+      "id": "random-match-keyword-1m-100-angular-filters",
+      "version": "1",
+      "name": "Random 1M (100-d) · keyword match filters",
+      "description": "1M random vectors with keyword payload fields a and b. Queries filter with exact keyword matches combined by AND/OR.",
+      "vectorCount": 1000000,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 100, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "a", "type": "keyword", "filterable": true },
+        { "name": "b", "type": "keyword", "filterable": true }
+      ],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/random_keywords_1m.tgz",
+        "sizeBytes": 376146082,
+        "checksum": "md5:pqnVkLEmAh4z/uLDPdhyow==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 25, "filtered": true }
+    },
+    {
+      "id": "random-range-float-1m-100-angular-filters",
+      "version": "1",
+      "name": "Random 1M (100-d) · float range filters",
+      "description": "1M random vectors with float payload fields a and b. Queries filter with numeric ranges combined by AND/OR.",
+      "vectorCount": 1000000,
+      "vectors": [{ "name": "default", "kind": "dense", "dimensions": 100, "distance": "Cosine" }],
+      "supportedQueryTypes": ["dense"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "a", "type": "float", "filterable": true },
+        { "name": "b", "type": "float", "filterable": true }
+      ],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/random_float_1m.tgz",
+        "sizeBytes": 389839540,
+        "checksum": "md5:SBGKQUNlaSt4Qrpys7qzYQ==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 25, "filtered": true }
+    },
+    {
+      "id": "wiki-hybrid-768-1m-filters",
+      "version": "1",
+      "name": "Wiki Hybrid 768 1M (768-d + BM25) · filters",
+      "description": "1M Wikipedia paragraphs with dense (768-d Dot) and BM25 sparse vectors plus article metadata. Supports dense, sparse, and hybrid with filtered ground truth.",
+      "vectorCount": 1000000,
+      "vectors": [
+        { "name": "dense", "kind": "dense", "dimensions": 768, "distance": "Dot" },
+        { "name": "bm25", "kind": "sparse", "sparse": { "encoder": "BM25", "model": "bm25-1.13.4", "version": "1", "tokenizer": "wordpiece-30k", "vocabulary": "30k", "idf": "dataset_idf" } }
+      ],
+      "supportedQueryTypes": ["dense", "sparse", "hybrid"],
+      "supportsFiltering": true,
+      "payloadFields": [
+        { "name": "language", "type": "keyword", "filterable": true },
+        { "name": "views", "type": "integer", "filterable": true },
+        { "name": "location", "type": "geo", "filterable": true },
+        { "name": "title", "type": "text", "filterable": false }
+      ],
+      "supportedQuantization": ["scalar", "product", "binary"],
+      "sparseProfile": { "encoder": "BM25", "model": "bm25-1.13.4", "version": "1", "tokenizer": "wordpiece-30k", "vocabulary": "30k", "idf": "dataset_idf" },
+      "hybridProfile": { "fusion": "rrf", "prefetchLimit": 100, "denseVector": "dense", "sparseVector": "bm25" },
+      "source": {
+        "url": "https://storage.googleapis.com/ann-filtered-benchmark/datasets/wiki-hybrid-768-1m-filters.tgz",
+        "sizeBytes": 1450000000,
+        "checksum": "md5:WikiHybridPlaceholderChecksum==",
+        "format": "qdrant-benchmark-tgz"
+      },
+      "groundTruth": { "neighbors": 100, "filtered": true }
+    }
+  ]
+}
