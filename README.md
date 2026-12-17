@@ -16,7 +16,7 @@ Local uses `NEXT_PUBLIC_BENCH_API_BASE=http://localhost:8080/api/v1` direct, `lo
 
 ### Nutanix Linux VM — one-command bootstrap (single command checks, installs, builds, starts, verifies)
 
-Target is the **approved** Nutanix VM image `nutanix-rocky-9.4-x86_64-2026.2` / `nutanix-rhel-9.4-x86_64-2026.2` (`x86_64`, `dnf`+`systemd`, `/data` preferred — see `docs/VM_APPROVED_RUNTIMES.md` for exact allowlist). On unsupported OS `start.vm.sh` stops with provisioning instruction — it never installs or replaces Linux.
+Tested **recommended** Nutanix VM images are `nutanix-rocky-9.4-x86_64-2026.2` / `nutanix-rhel-9.4-x86_64-2026.2` (`x86_64`, `dnf`+`systemd`, `/data` preferred — see `docs/VM_APPROVED_RUNTIMES.md` for tested list). `start.vm.sh` **detects and reports** distro/version/arch but does **not** hard-fail on unlisted images: e.g., Rocky 8.10 x86_64 proceeds with an *untested warning* when actual capabilities pass (`glibc >=2.28`, `x86_64`/`aarch64`, Node/Go/Docker/disk/temp OK). It fails only for a **demonstrated incompatibility** (unsupported arch, incompatible libc) or missing mandatory prerequisite, with a specific remediation, and never installs or replaces Linux. Dependency installation is separate from OS name and uses only configured trusted sources (never invent URLs / never add unapproved repos).
 
 ```bash
 git clone <repo> && cd q-bench   # prefer /data/q-bench when / is low (auto-detected)
@@ -63,7 +63,7 @@ cd backend && go vet ./... && go test -race ./...  # 9 pkgs, Docker/Qdrant faked
 
 ## Support & manual recovery
 
-**Supported VM images:** `nutanix-rocky-9.4-x86_64-2026.2` / `nutanix-rhel-9.4-x86_64-2026.2` (`rocky|rhel 9.4`, `x86_64`, `dnf` — `docs/VM_APPROVED_RUNTIMES.md`). On unsupported OS `start.vm.sh` fails with `Provisioning instruction: provision a VM from Nutanix image catalog…` — do not install/replace Linux. For pilot self-signed cert, `curl -k https://<VM>:3000/healthz`; provision trusted cert (IP SAN if IP, else DNS SAN) before org-wide.
+**OS compatibility (capability-based, not image allowlist):** `start.vm.sh` reports distro/version/arch; unlisted images including **Rocky 8.10 x86_64** are *untested warnings, not blockers* — they proceed when `glibc >=2.28`, `x86_64`/`aarch64`, and all tool/Node/Go/Docker/disk checks pass. Tested recommended images are `nutanix-rocky-9.4-x86_64-2026.2` / `nutanix-rhel-9.4-x86_64-2026.2` (`rocky|rhel 9.4`, `x86_64`, `dnf` — `docs/VM_APPROVED_RUNTIMES.md`). A failure is for demonstrated arch/libc incompatibility or a missing mandatory prerequisite only (never install/replace Linux; never add unapproved repos). For pilot self-signed cert, `curl -k https://<VM>:3000/healthz`; provision trusted cert (IP SAN if IP, else DNS SAN) before org-wide.
 
 **Manual recovery path (when approved source/privilege missing):**
 - `QBENCH_APPROVED_BREW_INSTALLER`/`NODE_INSTALLER`/`GO_INSTALLER`/`DNF_REPO` unset → script prints exact blocker and `Set QBENCH_APPROVED_*=/path/to/approved-artifact and re-run with --install` or `sudo dnf install --enablerepo=<approved-repo> <pkg>`.

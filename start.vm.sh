@@ -47,6 +47,16 @@ QBENCH_TMP_DIR="${QBENCH_TMP_DIR:-}"
 GIT_TIMEOUT="${QBENCH_GIT_TIMEOUT:-15}"
 CURL_TIMEOUT="${QBENCH_CURL_TIMEOUT:-10}"
 
+# ---- Preflight: backend schema must exist (service reads config/schema.json from backend/ WorkingDirectory) ----
+if [[ ! -f "$ROOT/backend/config/schema.json" ]]; then
+  cat >&2 <<EOF
+error: backend schema not found at $ROOT/backend/config/schema.json (expected relative config/schema.json from backend/ WorkingDirectory)
+This file is required for the backend to start (it reads config.SchemaPath default config/schema.json relative to backend/).
+Fix: ensure checkout is complete (git status) and backend/config/schema.json exists from git; do not move the backend binary. WorkingDirectory for the backend service is $ROOT/backend so config/schema.json resolves there.
+EOF
+  exit 1
+fi
+
 # ---- Helpers: never run Git via sudo; use invoking user's SSH agent ----
 # If script is invoked via sudo, Git must still run as $SUDO_USER so their SSH key/agent is used.
 GIT_AS_USER_CMD=()
@@ -937,7 +947,9 @@ EOF
   echo "systemd services enabled and started"
 else
   # Fallback: nohup with pid files, survives shell exit
-  start_nohup "qbench-backend" "$BACKEND_PIDFILE" "$BACKEND_LOG" env QBENCH_ADDR="$QBENCH_ADDR" QBENCH_CORS_ORIGINS="$QBENCH_CORS_ORIGINS" QBENCH_PUBLIC_ORIGIN="$PUBLIC_ORIGIN" QBENCH_DATA_DIR="$DATA_DIR" "$ROOT/backend/bin/qbench-server"
+  # Backend must run with WorkingDirectory=$ROOT/backend so relative config/schema.json resolves (file at backend/config/schema.json).
+  # Launcher cwd stays unchanged (cd happens inside bash -c subprocess, not in launcher).
+  start_nohup "qbench-backend" "$BACKEND_PIDFILE" "$BACKEND_LOG" bash -c 'cd "$1" && exec "$2"' _ "$ROOT/backend" "$ROOT/backend/bin/qbench-server"
   # Pass through LLM env if set
   start_nohup "qbench-ui" "$UI_PIDFILE" "$UI_LOG" env NEXT_PUBLIC_BENCH_API_BASE=/api/v1 PORT="$UI_PORT" HOSTNAME=127.0.0.1 QBENCH_BACKEND_URL="$BACKEND_URL" npm run start -- -p "$UI_PORT" -H 127.0.0.1
   start_nohup "qbench-proxy" "$PROXY_PIDFILE" "$PROXY_LOG" node "$ROOT/scripts/vm-proxy.mjs"

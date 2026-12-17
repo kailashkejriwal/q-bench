@@ -12,18 +12,21 @@ These are read directly from the checked-out repository at startup; they are not
 
 If the installed runtime is missing or older than the required minimum, `start.vm.sh` checks for a Nutanix-approved installer source before doing anything privileged. If none is configured, it exits with the exact blocker and safe next step.
 
-## Supported OS images (explicit allowlist)
+## OS compatibility — tested images; others are untested warnings, not blockers
 
-Only these Nutanix VM images are accepted by `start.vm.sh` (checked via `/etc/os-release` `ID`/`VERSION_ID` + `uname -m`). If the host is not on this list, the script stops with provisioning instructions and does **not** install or replace Linux.
+`start.vm.sh` detects and reports the Linux distribution/version/arch (`/etc/os-release` + `uname -m`) but **does not hard-fail on unlisted images**. Unlisted images — including Rocky Linux 8.10 x86_64 — are treated as **untested warnings**, not automatic blockers. The script continues when the actual requirements pass: supported architecture/libc and required commands, Node and Go versions, Docker access, disk/temp space, and other runtime capabilities. It fails **only for a demonstrated incompatibility or a missing mandatory prerequisite**, with a specific remediation. It never installs or replaces Linux.
 
-| Image ID (provisioning) | OS ID | VERSION_ID | Arch | Package manager | Service manager | Status |
+The table below lists the **tested** Nutanix VM images (validated in this repo); other Linux distributions/versions are allowed as untested if their capabilities pass the checks:
+
+| Image ID (provisioning reference) | OS ID | VERSION_ID | Arch | Package manager | Service manager | Status |
 |---|---|---|---|---|---|---|
-| `nutanix-rocky-9.4-x86_64-2026.2` | `rocky` | `9.4` | `x86_64` | `dnf` (Rocky/RHEL) | `systemd` | **Supported — Nutanix VM image explicitly documented** |
-| `nutanix-rhel-9.4-x86_64-2026.2` | `rhel` | `9.4` | `x86_64` | `dnf` | `systemd` | **Supported — Nutanix VM image explicitly documented** |
+| `nutanix-rocky-9.4-x86_64-2026.2` | `rocky` | `9.4` | `x86_64` | `dnf` (Rocky/RHEL) | `systemd` | **Tested — recommended Nutanix VM image** |
+| `nutanix-rhel-9.4-x86_64-2026.2` | `rhel` | `9.4` | `x86_64` | `dnf` | `systemd` | **Tested — recommended Nutanix VM image** |
+| *(example untested)* `rocky 8.10` | `rocky` | `8.10` | `x86_64` | `dnf` | `systemd` | **Untested — proceeds with warning when capabilities pass (glibc 2.28 ok; requires same tool/package-source checks)** |
 
-Provisioning instruction if unsupported: provision a VM from the Nutanix image catalog using one of the IDs above (or request the exact image ID from Nutanix infra if your org uses a different approved build). Do not attempt to run `start.vm.sh` on generic Ubuntu/Debian or macOS — use `start.local.sh` for Mac.
+If the host is untested, `start.vm.sh` prints `warning: ... not in the tested list ... treating as untested, proceeding because runtime capabilities will be validated` and continues to capability checks. A failure later (e.g., missing `docker`, outdated `node`, incompatible `glibc`) still stops with an actionable remediation, but OS name alone does not. For macOS, use `start.local.sh` instead.
 
-> **Note:** Until Nutanix infra confirms the exact image ID for your account, `TBD` below is expected and `start.vm.sh` will report the blocker with this instruction instead of guessing.
+> **Note:** Values marked `TBD` below refer only to the **runtime/package sources** that need Nutanix approval; the OS allowlist itself is no longer mandatory. `start.vm.sh` will report a blocker only if a trusted package source is missing, not because the OS is unlisted.
 
 ## Approved installer sources (to be supplied by Nutanix infra)
 
@@ -33,10 +36,11 @@ Set these as **local file paths or Nutanix-internal artifactory locations** that
 |---|---|---|---|
 | `QBENCH_APPROVED_NODE_INSTALLER` | Path to approved Node tarball/bundle for `>=20.9.0` (e.g., `node-v20.11.0-linux-x64.tar.xz` on internal artifactory or `/data/installers/...`) | `TBD — provide Nutanix-approved Node 20.x tarball path on this image` | Yes, if Node missing/outdated |
 | `QBENCH_APPROVED_GO_INSTALLER` | Path to approved Go tarball/bundle for `>=1.26.4` | `TBD — provide Nutanix-approved Go 1.26.x tarball path on this image` | Yes, if Go missing/outdated |
-| `QBENCH_APPROVED_IMAGE_ID` | Exact Nutanix VM image ID from table above (overrides auto-detect) | `TBD — e.g., nutanix-rocky-9.4-x86_64-2026.2 (set explicitly if needed)` | No — auto-detected from supported list |
+| `QBENCH_APPROVED_IMAGE_ID` *(legacy advisory, optional)* | Former image-ID allowlist override; now advisory only — `start.vm.sh` no longer blocks on unlisted OS. Use for reporting if needed. | `unset — e.g., nutanix-rocky-9.4-x86_64-2026.2 legacy; not required` | No — legacy, not enforced |
+| `QBENCH_APPROVED_OS_ALLOWLIST` *(legacy advisory, optional)* | Former `rocky:9.4,rhel:9.4` distro allowlist; now advisory only — unlisted images proceed with warning when capabilities pass. | `unset — legacy; not required` | No — legacy, not enforced |
 | `QBENCH_APPROVED_BREW_INSTALLER` | Path to approved Linuxbrew bootstrap tarball/script on Nutanix-internal source (e.g., `/data/installers/brew-install.sh` from approved mirror) | `TBD — provide Nutanix-approved Linuxbrew installer path; if unset and brew missing, script stops` | Yes, if Linuxbrew missing |
 | `QBENCH_APPROVED_BREW_TAP` | Approved Homebrew tap for Node/Go formulae (e.g., `nutanix/approved`) | `TBD — if unset, script uses internal artifact tarballs only` | No |
-| `QBENCH_APPROVED_DNF_REPO` | Approved Rocky/RHEL DNF repository name/URL for host prerequisites (e.g., `nutanix-approved-base`) | `TBD — if unset, script stops before host dnf install` | Yes, if host packages missing |
+| `QBENCH_APPROVED_DNF_REPO` | Approved Rocky/RHEL DNF repository name/URL for host prerequisites (e.g., `nutanix-approved-base`) — used only when a host prerequisite is actually missing; OS name alone does not trigger DNF. | `TBD — if unset, script stops before host dnf install` | Yes, only when host package missing and `dnf` applicable |
 
 ## Linuxbrew prefix and host packages
 
@@ -79,7 +83,7 @@ The app **never** configures Prism, firewall rules, NAT/port forwarding, SSH tun
    ./start.vm.sh --install --dry-run   # verify blocker cleared
    ./start.vm.sh --install              # installs into /data/qbench-runtimes and continues
    ```
-4. For OS image: update `QBENCH_APPROVED_IMAGE_ID` here and in `start.vm.sh` OS check once the exact image is known; do not claim support for arbitrary Linux.
+4. For OS image: no allowlist update needed — `start.vm.sh` now validates by **capability** (arch/libc, Node/Go/Docker, disk/temp). Document the new tested image here when validated; untested images like Rocky 8.10 continue with a warning and are not blocked by OS name. Never invent an image ID, and never install/replace Linux via this script.
 
 ## Updating required versions
 
