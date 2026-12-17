@@ -63,7 +63,7 @@ Tests: `go test -race ./...` (no Docker or network needed — Docker and Qdrant 
 
 ## VM deployment (`https://<VM>:3000` single origin)
 
-See `../docs/VM_DEPLOYMENT.md` for the one-command production flow (`./start.vm.sh` on approved Nutanix Linux VM builds `next build` + Go behind TLS proxy on `:3000` to loopback `127.0.0.1:3001`/`127.0.0.1:8080` with relative `/api/v1`, SSE `proxy_buffering off`), lifecycle (`status.vm.sh`/`logs.vm.sh`/`stop.vm.sh`), network/TLS/SSO prerequisites, and second-machine verification. Local dev stays `./start.local.sh` (`next dev`, `localhost:3000` direct).
+See `../docs/VM_DEPLOYMENT.md` for the one-command production flow (`./start.vm.sh` on approved Nutanix Linux VM builds `next build` + Go behind TLS proxy on `:3000` to loopback `127.0.0.1:3001`/`127.0.0.1:8080` with relative `/api/v1`, SSE `proxy_buffering off`), lifecycle (`start.vm.sh` foreground streaming backend logs only + `status.vm.sh`/`stop.vm.sh`), network/TLS/SSO prerequisites, and second-machine verification. Local dev stays `./start.local.sh` (`next dev`, `localhost:3000` direct).
 
 ## Chat assistant (NAI)
 

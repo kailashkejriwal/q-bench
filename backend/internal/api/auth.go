@@ -2,11 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"qbench/internal/auth"
+	"qbench/internal/llm"
 )
 
 const maxTokenBodyBytes = 8192
@@ -81,6 +83,13 @@ func (s *Server) resolveAuthToken(w http.ResponseWriter, r *http.Request) (token
 
 // POST /api/v1/auth/session {token}
 func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
+	// Diagnostics: log inbound Origin for NAI debugging (never log token/auth headers)
+	inboundOrigin := r.Header.Get("Origin")
+	if inboundOrigin != "" {
+		log.Printf("[NAI] inbound POST /api/v1/auth/session Origin present: %q — not forwarded to NAI (verified contract does not require browser Origin)", llm.Redact(inboundOrigin, ""))
+	} else {
+		log.Printf("[NAI] inbound POST /api/v1/auth/session Origin absent — not forwarded to NAI")
+	}
 	// Live chat is always enabled; do not gate on QBENCH_LLM_ENABLED.
 	if origin := r.Header.Get("Origin"); origin != "" && len(s.CORSOrigins) > 0 {
 		allowed := false

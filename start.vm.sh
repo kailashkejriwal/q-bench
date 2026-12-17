@@ -651,18 +651,15 @@ else
   DATA_DIR="$ROOT/data"
   echo "warning: falling back to $DATA_DIR inside repo clone; datasets/reports will be lost on re-clone. Set QBENCH_DATA_DIR to a persistent path (prefer /data/qbench-data)." >&2
 fi
-LOG_DIR="${QBENCH_LOG_DIR:-$DATA_DIR/logs}"
 # Never delete user data — only create dirs, never rm -rf DATA_DIR
-mkdir -p "$DATA_DIR" "$LOG_DIR" "$DATA_DIR/datasets" "$DATA_DIR/runs"
+# Foreground mode: do not create log files, log directories, or PID files. Only persistent data dirs are created.
+mkdir -p "$DATA_DIR" "$DATA_DIR/datasets" "$DATA_DIR/runs"
 # Ensure writable before building (fail with actionable, not silent)
 ensure_writable_or_fail "$DATA_DIR" "data dir" || exit 1
-ensure_writable_or_fail "$LOG_DIR" "log dir" || exit 1
 ensure_writable_or_fail "$DATA_DIR/datasets" "datasets dir" || exit 1
 ensure_writable_or_fail "$DATA_DIR/runs" "runs dir" || exit 1
 chmod 750 "$DATA_DIR" 2>/dev/null || true
-chmod 750 "$LOG_DIR" 2>/dev/null || true
 echo "Data dir: $DATA_DIR (persistent, outside repo clone, never deleted on startup)"
-echo "Log dir:  $LOG_DIR"
 # Build caches/temp: prefer /data when / low
 if [[ -d "/data" ]] && has_writable_dir "/data"; then
   if [[ -z "${QBENCH_TMP_DIR:-}" && -z "${TMPDIR:-}" ]]; then
@@ -692,14 +689,8 @@ port_in_use() {
 # Idempotent rerun: if services already healthy, don't fail on ports-in-use — verify and exit mostly no-op
 already_running=false
 if run_with_timeout 5 curl -fs "$BACKEND_URL/healthz" >/dev/null 2>&1 && run_with_timeout 5 curl -fs "$UI_URL" >/dev/null 2>&1; then
-  # Check if our pidfiles/systemd indicate we own these ports
-  if [[ -d /run/systemd/system ]] && systemctl is-active --quiet qbench-backend 2>/dev/null; then already_running=true
-  elif [[ -f "$LOG_DIR/backend.pid" && -f "$LOG_DIR/ui.pid" ]]; then
-    if kill -0 "$(cat "$LOG_DIR/backend.pid" 2>/dev/null)" 2>/dev/null && kill -0 "$(cat "$LOG_DIR/ui.pid" 2>/dev/null)" 2>/dev/null; then already_running=true; fi
-  fi
-  if [[ "$already_running" == "true" ]]; then
-    echo "Q-Bench services already running (healthz ok, ports owned) — re-running is safe and mostly no-op; verifying build and health..."
-  fi
+  echo "Q-Bench services already running (healthz ok) — re-running is safe and mostly no-op; verifying build and health..."
+  already_running=true
 fi
 if [[ "$already_running" != "true" ]]; then
   for p in "$PUBLIC_PORT" "$UI_PORT" "$BACKEND_PORT"; do
@@ -821,27 +812,20 @@ fi
 echo "Public origin: $PUBLIC_ORIGIN (TLS $TLS_MODE, discovered host $DISCOVERED_HOST)"
 
 # ---- 7. Start backend, UI, proxy with supervision (FR-2.7) ----
-# Use systemd if available and running as appropriate; else fallback to nohup pid files that survive SSH exit.
-USE_SYSTEMD=false
-if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then USE_SYSTEMD=true; echo "Service manager: systemd (system)"; else echo "Service manager: systemd available but not root; using fallback nohup (pids in $LOG_DIR). For systemd user units, run with sudo or configure user systemd." >&2; fi
-else
-  echo "Service manager: fallback nohup (pid files in $LOG_DIR, survive SSH exit via nohup/disown)"
-fi
-
-BACKEND_LOG="$LOG_DIR/backend.log"
-UI_LOG="$LOG_DIR/ui.log"
-PROXY_LOG="$LOG_DIR/proxy.log"
-BACKEND_PIDFILE="$LOG_DIR/backend.pid"
-UI_PIDFILE="$LOG_DIR/ui.pid"
-PROXY_PIDFILE="$LOG_DIR/proxy.pid"
+# ---- 7. Foreground backend-only logging supervisor (no detached, no log/pid files) ----
+# This script stays attached to the terminal and streams only the Go backend logs.
+# UI and proxy run as suppressed children (stdout/stderr to /dev/null). Backend runs
+# with output to this terminal. No nohup/disown/systemd, no log files/pid files.
+# On Ctrl-C, SIGTERM, SIGHUP, or SSH closure, only children started here are stopped.
+# Startup failures clean up already-started children and return a useful error.
+# Do not create or delete log files/dirs, datasets, runs, or certs.
 
 # Forward QBENCH_* env to backend unchanged; set VM-specific defaults
 export QBENCH_ADDR="${QBENCH_ADDR:-127.0.0.1:${BACKEND_PORT}}"
 export QBENCH_CORS_ORIGINS="${QBENCH_CORS_ORIGINS:-$PUBLIC_ORIGIN}"
 export QBENCH_PUBLIC_ORIGIN="$PUBLIC_ORIGIN"
 export QBENCH_DATA_DIR="$DATA_DIR"
-# Do not expose backend on public interface when behind proxy (FR-3)
+# Do not expose backend on public interface when behind proxy
 if [[ "$QBENCH_ADDR" != "127.0.0.1:"* && "$QBENCH_ADDR" != "localhost:"* && "$QBENCH_ADDR" != "[::1]:"* ]]; then
   echo "warning: QBENCH_ADDR=$QBENCH_ADDR is not loopback; backend will be exposed beyond proxy. Use 127.0.0.1:${BACKEND_PORT} behind proxy." >&2
 fi
@@ -852,119 +836,139 @@ export QBENCH_TLS_CERT QBENCH_TLS_KEY
 # Secure cookie must be false for http pilot fallback, true for https org use
 if [[ "$TLS_MODE" == "http" ]]; then export QBENCH_SESSION_COOKIE_SECURE="false"; fi
 
-# Prevent accidental Docker TCP exposure (FR security)
+# Prevent accidental Docker TCP exposure
 if [[ -n "${DOCKER_HOST:-}" ]] && [[ "$DOCKER_HOST" == tcp://* ]]; then
   echo "warning: DOCKER_HOST=$DOCKER_HOST exposes Docker daemon on TCP; restrict to unix socket on this VM." >&2
 fi
 
-start_nohup() {
-  local name="$1" pidfile="$2" log="$3"; shift 3
-  if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
-    echo "$name already running (pid $(cat "$pidfile"))"
-    return 0
-  fi
-  echo "Starting $name: $* (log $log)"
-  # Never delete user data; logs are appended, not truncated on re-run
-  nohup "$@" >>"$log" 2>&1 &
-  local pid=$!
-  echo "$pid" >"$pidfile"
-  disown || true
-  sleep 1
-  if ! kill -0 "$pid" 2>/dev/null; then
-    echo "error: $name failed to start; see $log" >&2
-    tail -n 50 "$log" >&2 || true
-    return 1
-  fi
-  echo "$name started pid $pid"
+# Deprecated LLM flag — always enabled, but honor env for backwards compat and normalize
+if [[ "${QBENCH_LLM_ENABLED:-true}" != "true" ]]; then
+  echo "note: QBENCH_LLM_ENABLED=${QBENCH_LLM_ENABLED} is deprecated; chat is always enabled. Treating as enabled." >&2
+  export QBENCH_LLM_ENABLED="true"
+else
+  export QBENCH_LLM_ENABLED="true"
+fi
+if [[ -n "${QBENCH_LOG_LEVEL:-}" ]]; then export QBENCH_LOG_LEVEL; fi
+if [[ -n "${QBENCH_MAX_CONCURRENT_RUNS:-}" ]]; then export QBENCH_MAX_CONCURRENT_RUNS; fi
+if [[ -n "${QBENCH_SSO_ENABLED:-}" ]]; then export QBENCH_SSO_ENABLED; fi
+export QBENCH_LLM_API_BASE="${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}"
+export QBENCH_LLM_MODEL="${QBENCH_LLM_MODEL:-muse-spark-816b}"
+export QBENCH_LLM_MAX_TOKENS="${QBENCH_LLM_MAX_TOKENS:-4096}"
+
+CHILD_PIDS=()
+CLEANING_UP=false
+
+cleanup_children() {
+  if [[ "$CLEANING_UP" == "true" ]]; then return 0; fi
+  CLEANING_UP=true
+  local pid
+  for pid in "${CHILD_PIDS[@]}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+  # Give children a moment to exit gracefully
+  local waited=0
+  while (( waited < 5 )); do
+    local alive=false
+    for pid in "${CHILD_PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then alive=true; break; fi
+    done
+    if [[ "$alive" == "false" ]]; then break; fi
+    sleep 1
+    waited=$((waited+1))
+  done
+  # Force kill any still alive
+  for pid in "${CHILD_PIDS[@]}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  done
+  # Do not delete logs/datasets/runs/certs — only stop processes we started
 }
 
-if [[ "$USE_SYSTEMD" == "true" ]]; then
-  # Systemd units (system-wide) — idempotent reload
-  cat > /etc/systemd/system/qbench-backend.service <<EOF
-[Unit]
-Description=Q-Bench Go API (loopback ${QBENCH_ADDR})
-After=network.target docker.service
-Requires=docker.service
-[Service]
-Type=simple
-WorkingDirectory=$ROOT/backend
-Environment=QBENCH_ADDR=${QBENCH_ADDR}
-Environment=QBENCH_DATA_DIR=${DATA_DIR}
-Environment=QBENCH_CORS_ORIGINS=${QBENCH_CORS_ORIGINS}
-Environment=QBENCH_PUBLIC_ORIGIN=${PUBLIC_ORIGIN}
-Environment=QBENCH_LLM_ENABLED=${QBENCH_LLM_ENABLED:-true}
-Environment=QBENCH_LLM_API_BASE=${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}
-Environment=QBENCH_LLM_MODEL=${QBENCH_LLM_MODEL:-muse-spark-816b}
-EnvironmentFile=-/etc/qbench/env
-ExecStart=$ROOT/backend/bin/qbench-server
-Restart=on-failure
-RestartSec=5
-StandardOutput=append:$BACKEND_LOG
-StandardError=append:$BACKEND_LOG
-ReadWritePaths=$DATA_DIR $LOG_DIR
-[Install]
-WantedBy=multi-user.target
-EOF
-  cat > /etc/systemd/system/qbench-ui.service <<EOF
-[Unit]
-Description=Q-Bench Next.js UI (loopback ${UI_URL})
-After=qbench-backend.service
-[Service]
-Type=simple
-WorkingDirectory=$ROOT
-Environment=NEXT_PUBLIC_BENCH_API_BASE=/api/v1
-Environment=PORT=${UI_PORT}
-Environment=HOSTNAME=127.0.0.1
-Environment=QBENCH_BACKEND_URL=${BACKEND_URL}
-ExecStart=/usr/bin/env npm run start -- -p ${UI_PORT} -H 127.0.0.1
-Restart=on-failure
-StandardOutput=append:$UI_LOG
-StandardError=append:$UI_LOG
-[Install]
-WantedBy=multi-user.target
-EOF
-  cat > /etc/systemd/system/qbench-proxy.service <<EOF
-[Unit]
-Description=Q-Bench TLS proxy :${PUBLIC_PORT} → UI+API
-After=qbench-ui.service qbench-backend.service
-[Service]
-Type=simple
-WorkingDirectory=$ROOT
-Environment=QBENCH_PUBLIC_PORT=${PUBLIC_PORT}
-Environment=QBENCH_UI_URL=${UI_URL}
-Environment=QBENCH_BACKEND_URL=${BACKEND_URL}
-Environment=QBENCH_TLS_CERT=${QBENCH_TLS_CERT}
-Environment=QBENCH_TLS_KEY=${QBENCH_TLS_KEY}
-ExecStart=/usr/bin/node $ROOT/scripts/vm-proxy.mjs
-Restart=on-failure
-StandardOutput=append:$PROXY_LOG
-StandardError=append:$PROXY_LOG
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable --now qbench-backend qbench-ui qbench-proxy
-  echo "systemd services enabled and started"
-else
-  # Fallback: nohup with pid files, survives shell exit
-  # Backend must run with WorkingDirectory=$ROOT/backend so relative config/schema.json resolves (file at backend/config/schema.json).
-  # Launcher cwd stays unchanged (cd happens inside bash -c subprocess, not in launcher).
-  start_nohup "qbench-backend" "$BACKEND_PIDFILE" "$BACKEND_LOG" bash -c 'cd "$1" && exec "$2"' _ "$ROOT/backend" "$ROOT/backend/bin/qbench-server"
-  # Pass through LLM env if set
-  start_nohup "qbench-ui" "$UI_PIDFILE" "$UI_LOG" env NEXT_PUBLIC_BENCH_API_BASE=/api/v1 PORT="$UI_PORT" HOSTNAME=127.0.0.1 QBENCH_BACKEND_URL="$BACKEND_URL" npm run start -- -p "$UI_PORT" -H 127.0.0.1
-  start_nohup "qbench-proxy" "$PROXY_PIDFILE" "$PROXY_LOG" node "$ROOT/scripts/vm-proxy.mjs"
+handle_signal() {
+  local sig="$1"
+  echo "" >&2
+  if [[ "$sig" == "HUP" ]]; then
+    echo "Shutting down Q-Bench (hangup/SSH closed) — stopping children only..." >&2
+  else
+    echo "Shutting down Q-Bench (signal $sig) — stopping children only..." >&2
+  fi
+  cleanup_children
+  # Do not kill unrelated processes; exit cleanly
+  exit 0
+}
+
+trap 'handle_signal INT' INT
+trap 'handle_signal TERM' TERM
+trap 'handle_signal HUP' HUP
+# Ensure cleanup on any exit path (including startup failure) without killing unrelated processes
+trap 'cleanup_children' EXIT
+
+echo "Starting Q-Bench in foreground mode (backend logs to this terminal, UI/proxy suppressed)..."
+echo "Press Ctrl-C to stop all services gracefully."
+
+# Helper to start suppressed child and track PID
+start_suppressed() {
+  local name="$1"; shift
+  echo "Starting $name (suppressed, no log file)..."
+  # UI/proxy must not pollute backend log stream: redirect both stdout/stderr to /dev/null
+  "$@" >/dev/null 2>&1 &
+  local pid=$!
+  CHILD_PIDS+=("$pid")
+  sleep 1
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "error: $name failed to start (pid $pid exited immediately)." >&2
+    echo "Manual recovery: check $name configuration, ports $UI_PORT/$PUBLIC_PORT, and run 'npm run build' output above." >&2
+    cleanup_children
+    trap - EXIT
+    return 1
+  fi
+  echo "$name started (pid $pid, suppressed)"
+}
+
+# Start UI and proxy first, suppressed
+if ! start_suppressed "qbench-ui" env NEXT_PUBLIC_BENCH_API_BASE=/api/v1 PORT="$UI_PORT" HOSTNAME=127.0.0.1 QBENCH_BACKEND_URL="$BACKEND_URL" npm run start -- -p "$UI_PORT" -H 127.0.0.1; then
+  echo "error: qbench-ui failed to start — cleaning up and exiting." >&2
+  trap - EXIT
+  exit 1
+fi
+if ! start_suppressed "qbench-proxy" node "$ROOT/scripts/vm-proxy.mjs"; then
+  echo "error: qbench-proxy failed to start — cleaning up and exiting." >&2
+  trap - EXIT
+  cleanup_children
+  exit 1
 fi
 
-# NAI gateway reachability report (FR-4) — diagnostics only, never disables verification
+# NAI gateway reachability report — diagnostics only, never disables verification
 # Live chat is always enabled (QBENCH_LLM_ENABLED is deprecated).
-echo "Chat assistant: live NAI enabled (gateway ${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1} model ${QBENCH_LLM_MODEL:-muse-spark-816b}) — always enabled; each user must still submit their own NuToken via UI/session."
-if run_with_timeout 5 curl -fs "${QBENCH_LLM_API_BASE:-https://tokens.corp.nutanix.com/enterpriseai/gateway/v1}/models" >/dev/null 2>&1; then
+echo "Chat assistant: live NAI enabled (gateway ${QBENCH_LLM_API_BASE} model ${QBENCH_LLM_MODEL}) — always enabled; each user must still submit their own NuToken via UI/session."
+if run_with_timeout 5 curl -fs "${QBENCH_LLM_API_BASE}/models" >/dev/null 2>&1; then
   echo "NAI gateway: unexpectedly reachable without auth (check gateway); user NuToken still required."
 else
   echo "NAI gateway: not anonymously reachable (expected 401); backend will validate per-user NuToken via NAI on POST /api/v1/auth/session."
 fi
 
-# ---- 8. Wait for health checks, then print URL/status/logs (FR-2.8, FR-6) ----
+# Start backend in background initially so we can health-check before entering foreground wait
+# Backend must run with WorkingDirectory=$ROOT/backend so relative config/schema.json resolves.
+# Launcher cwd stays unchanged (cd happens inside bash -c subprocess).
+echo "Starting qbench-backend (logs will stream below)..."
+bash -c 'cd "$1" && exec "$2"' _ "$ROOT/backend" "$ROOT/backend/bin/qbench-server" &
+BACKEND_PID=$!
+CHILD_PIDS+=("$BACKEND_PID")
+sleep 1
+if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+  echo "error: qbench-backend failed to start (pid $BACKEND_PID exited immediately)." >&2
+  echo "Manual recovery: check backend binary at $ROOT/backend/bin/qbench-server, config at $ROOT/backend/config/schema.json, and port $BACKEND_PORT." >&2
+  trap - EXIT
+  cleanup_children
+  exit 1
+fi
+echo "qbench-backend started (pid $BACKEND_PID, streaming to this terminal)"
+echo ""
+
+# ---- 8. Wait for health checks (before entering foreground wait) ----
 echo "Waiting for services to become healthy..."
 HEALTH_OK=false
 for _ in $(seq 1 90); do
@@ -972,19 +976,37 @@ for _ in $(seq 1 90); do
   if run_with_timeout 5 curl -fs "$BACKEND_URL/healthz" >/dev/null 2>&1; then BACKEND_HEALTH=true; fi
   if run_with_timeout 5 curl -fs "$UI_URL" >/dev/null 2>&1; then UI_HEALTH=true; fi
   if [[ "$BACKEND_HEALTH" == "true" && "$UI_HEALTH" == "true" ]]; then HEALTH_OK=true; break; fi
+  # If any child died during wait, abort with cleanup
+  if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+    echo "error: qbench-backend died during startup (pid $BACKEND_PID)." >&2
+    trap - EXIT
+    cleanup_children
+    exit 1
+  fi
+  ui_alive=false
+  for pid in "${CHILD_PIDS[@]}"; do
+    if [[ "$pid" != "$BACKEND_PID" ]] && kill -0 "$pid" 2>/dev/null; then ui_alive=true; fi
+  done
+  if [[ "$ui_alive" == "false" ]]; then
+    echo "error: qbench-ui or qbench-proxy died during startup." >&2
+    trap - EXIT
+    cleanup_children
+    exit 1
+  fi
   sleep 1
 done
 if [[ "$HEALTH_OK" != "true" ]]; then
-  echo "warning: backend/UI did not become healthy within 90s. Check $BACKEND_LOG $UI_LOG and docker status; proxy may still be starting." >&2
+  echo "warning: backend/UI did not become healthy within 90s. Check docker status and 'curl $BACKEND_URL/healthz'; proxy may still be starting." >&2
+  # Do not exit — allow foreground backend to continue and emit diagnostics
 fi
-# Public origin check via proxy (must succeed before printing URL) — diagnostics only, never configures firewall/NAT
+# Public origin check via proxy (must succeed before printing URL) — diagnostics only
 PUBLIC_OK=false
 CURL_TLS_FLAG=""
 if [[ "$TLS_MODE" == "https" ]]; then
   if run_with_timeout 5 curl -fs "$PUBLIC_ORIGIN/healthz" >/dev/null 2>&1; then PUBLIC_OK=true
   elif run_with_timeout 5 curl -kfs "$PUBLIC_ORIGIN/healthz" >/dev/null 2>&1; then PUBLIC_OK=true; CURL_TLS_FLAG="-k (self-signed)"; echo "note: public origin $PUBLIC_ORIGIN/healthz requires -k (self-signed); replace with trusted cert for org use." >&2
   fi
-  if [[ "$PUBLIC_OK" == "true" ]] && ! run_with_timeout 5 curl -kfs "$PUBLIC_ORIGIN/api/v1/schema" >/dev/null 2>&1; then echo "warning: proxy /api/v1 not yet serving via $PUBLIC_ORIGIN (check $PROXY_LOG)" >&2; PUBLIC_OK=false; fi
+  if [[ "$PUBLIC_OK" == "true" ]] && ! run_with_timeout 5 curl -kfs "$PUBLIC_ORIGIN/api/v1/schema" >/dev/null 2>&1; then echo "warning: proxy /api/v1 not yet serving via $PUBLIC_ORIGIN" >&2; PUBLIC_OK=false; fi
 else
   if run_with_timeout 5 curl -fs "$PUBLIC_ORIGIN/healthz" >/dev/null 2>&1; then PUBLIC_OK=true; fi
 fi
@@ -1001,17 +1023,30 @@ echo ""
 if [[ "$PUBLIC_OK" == "true" ]]; then
   printf '\033[1;32mQ-Bench VM is running. Open %s in an authorized browser. Backend %s (loopback only) and UI %s proxied via :%s.\033[0m\n' "$PUBLIC_ORIGIN" "$BACKEND_URL" "$UI_URL" "$PUBLIC_PORT"
 else
-  printf '\033[1;33mServices starting; public origin %s not yet healthy — check firewall/NAT and proxy logs. Backend %s UI %s\033[0m\n' "$PUBLIC_ORIGIN" "$BACKEND_URL" "$UI_URL"
+  printf '\033[1;33mServices starting; public origin %s not yet healthy — check firewall/NAT. Backend %s UI %s\033[0m\n' "$PUBLIC_ORIGIN" "$BACKEND_URL" "$UI_URL"
   echo "VM network prerequisites: VM NIC, route, firewall/security policy, and any NAT/port-forward must be configured by admin; start.vm.sh cannot configure Prism/upstream rules." >&2
   if [[ "$TLS_MODE" == "http" ]]; then echo "Plain http is for isolated local dev only; org-wide use requires https with trusted cert containing IP SAN or DNS SAN." >&2; fi
   echo "If you used a raw IP, cert must contain that IP as SAN; otherwise use internal DNS resolving to the VM." >&2
 fi
-echo "Status: $( [[ "$USE_SYSTEMD" == "true" ]] && echo "systemctl status qbench-backend qbench-ui qbench-proxy" || echo "./status.vm.sh" )"
-echo "Logs:   $BACKEND_LOG $UI_LOG $PROXY_LOG  (also ./logs.vm.sh)"
+echo "Foreground mode: backend logs stream below. Press Ctrl-C to stop all services."
+echo "Status: ./status.vm.sh (or check curl $PUBLIC_ORIGIN/healthz)"
 echo "Data:   $DATA_DIR/{datasets,runs} (persistent, survives restarts/upgrades, never deleted on startup)"
-echo "Stop:   $( [[ "$USE_SYSTEMD" == "true" ]] && echo "sudo systemctl stop qbench-proxy qbench-ui qbench-backend  or ./stop.vm.sh" || echo "./stop.vm.sh" )"
+echo "Stop:   Ctrl-C in this terminal (graceful, children only) or ./stop.vm.sh from another shell"
 echo "Concurrency: QBENCH_MAX_CONCURRENT_RUNS=${QBENCH_MAX_CONCURRENT_RUNS:-1} (queued beyond limit)"
 echo "Access control: $( [[ -n "${QBENCH_SSO_ENABLED:-}" ]] && echo "corporate SSO" || echo "restricted network/VPN allowlist — do not advertise org-wide until SSO configured (PRD §7)" )"
 if [[ -n "$CURL_TLS_FLAG" ]]; then echo "TLS: self-signed cert in use ($QBENCH_TLS_CERT) — browsers will warn until trusted cert is provisioned."; fi
 echo ""
 echo "Verify from a second machine (not localhost on VM): curl $CURL_TLS_FLAG $PUBLIC_ORIGIN/healthz && curl $CURL_TLS_FLAG $PUBLIC_ORIGIN/api/v1/schema | head"
+echo ""
+echo "--- Backend logs (only backend) ---"
+
+# Remove EXIT trap that would double-cleanup on wait exit; handle wait explicitly
+trap - EXIT
+# Foreground wait: stream backend logs until it exits or signal arrives
+# UI/proxy remain suppressed in background
+wait "$BACKEND_PID"
+BACKEND_EXIT=$?
+echo "" >&2
+echo "Backend exited with code $BACKEND_EXIT — cleaning up UI/proxy..." >&2
+cleanup_children
+exit "$BACKEND_EXIT"

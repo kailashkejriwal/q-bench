@@ -23,9 +23,8 @@ git clone <repo> && cd q-bench   # prefer /data/q-bench when / is low (auto-dete
 ./start.vm.sh               # checks OS/arch, Git (as you, timeout 15s), disk/writable, Linuxbrew (/data/linuxbrew) + Node>=18.17/rec20.9 + Go>=1.26.4 (from package-lock.json/go.mod) via approved brew/dnf/internal artifact (never sudo for brew/git/npm/go), builds (npm ci + next build, go build), starts proxy/backend/UI, verifies https://<VM>:3000/healthz
 ./start.vm.sh --dry-run     # check-only: prerequisites, disk, Git, runtimes, brew, docker
 ./start.vm.sh --install     # allow approved user-space installs into /data/qbench-runtimes (still no system replace, needs QBENCH_APPROVED_* source if not already present)
-./status.vm.sh              # ports/health/docker/logs (diagnostics only, never configures firewall/NAT)
-./logs.vm.sh                # tail logs (redacted)
-./stop.vm.sh                # stop all (idempotent, never deletes datasets/reports/volumes, no prune)
+./status.vm.sh              # ports/health/docker (diagnostics only, never configures firewall/NAT)
+./stop.vm.sh                # stop all (idempotent, never deletes datasets/reports/volumes, no prune; primary is Ctrl-C in start terminal)
 ```
 
 One-command flow is idempotent and mostly no-op on rerun (detects already-healthy services, skips ports). Host prerequisites only via explicitly approved `dnf --enablerepo=<QBENCH_APPROVED_DNF_REPO>` with minimum privilege; if approval/source/privilege missing, script stops with exact `sudo dnf install --enablerepo=…` command. Never deletes user files, benchmark data, reports, or Colima disks. See `docs/VM_DEPLOYMENT.md` for architecture + manual recovery path and `docs/VM_APPROVED_RUNTIMES.md` for exact supported image/source configuration (if `TBD`, blocker is reported, not guessed).
@@ -37,7 +36,7 @@ Documented dispatch: macOS → `start.local.sh` (next dev), Linux → `start.vm.
 ## Architecture modes
 
 - **Local (`start.local.sh`):** `next dev` on `localhost:3000`, Go on `:8080` (all interfaces via `QBENCH_ADDR=:8080`), CORS `localhost:3000`, foreground Go + background UI.
-- **VM (`start.vm.sh`):** `next start` on `127.0.0.1:3001` + Go on `127.0.0.1:8080` (loopback only) behind `scripts/vm-proxy.mjs` TLS terminator on `:3000` (`proxy_buffering off` for SSE). Browser uses relative `/api/v1`. Linuxbrew at `/data/linuxbrew` (reused, bootstrapped only from `QBENCH_APPROVED_BREW_INSTALLER`), Node/Go via approved `brew` or internal tarball into `/data/qbench-runtimes` (never system replace, never `sudo` for user ops), caches on `/data` (`/data/.npm-cache`, `/data/.gocache`, `/data/tmp`) when `/` low, persistent `QBENCH_DATA_DIR` outside clone (`/var/lib/qbench` → `~/qbench-data` → `./data`), pinned `qdrant/qdrant:v1.13.4`, `QBENCH_PUBLIC_ORIGIN` (`https://<VM>:3000` validated), systemd if available else nohup pidfiles surviving SSH exit. Never `prune` volumes.
+- **VM (`start.vm.sh`):** `next start` on `127.0.0.1:3001` + Go on `127.0.0.1:8080` (loopback only) behind `scripts/vm-proxy.mjs` TLS terminator on `:3000` (`proxy_buffering off` for SSE). Browser uses relative `/api/v1`. Linuxbrew at `/data/linuxbrew` (reused, bootstrapped only from `QBENCH_APPROVED_BREW_INSTALLER`), Node/Go via approved `brew` or internal tarball into `/data/qbench-runtimes` (never system replace, never `sudo` for user ops), caches on `/data` (`/data/.npm-cache`, `/data/.gocache`, `/data/tmp`) when `/` low, persistent `QBENCH_DATA_DIR` outside clone (`/var/lib/qbench` → `~/qbench-data` → `./data`), pinned `qdrant/qdrant:v1.13.4`, `QBENCH_PUBLIC_ORIGIN` (`https://<VM>:3000` validated), foreground mode: backend logs stream to terminal only, UI/proxy suppressed (no log/pid files, no systemd/nohup, Ctrl-C/SIGHUP graceful cleanup). Never `prune` volumes.
 
 Never run `next dev` for the team VM mode — use production build/start.
 
@@ -50,7 +49,7 @@ All `QBENCH_*` pass through to backend (see `backend/README.md` Configuration). 
 - `app/` — Next.js Nutanix-branded UI (`app/page.tsx` chat-first, `app/runs`, `components/Wizard.tsx` stepper, `lib/api.ts` relative base)
 - `backend/` — Go service (`cmd/qbench-server`, `internal/config` `QBENCH_PUBLIC_ORIGIN`/`CORS`, `internal/api` CORS/SSE, `internal/auth/session`, `internal/executor.Local`, `internal/runs`)
 - `scripts/vm-proxy.mjs` — VM TLS proxy (`:3000` → loopback UI/API, no buffering)
-- `start.local.sh` / `start.vm.sh` / `stop.vm.sh` / `status.vm.sh` / `logs.vm.sh` — lifecycle (see `docs/VM_DEPLOYMENT.md`)
+- `start.local.sh` / `start.vm.sh` / `stop.vm.sh` / `status.vm.sh` — lifecycle (foreground, no log files; see `docs/VM_DEPLOYMENT.md`)
 - `docs/VM_DEPLOYMENT.md` — full VM prerequisites, one-command flow, verification from second machine, security, troubleshooting
 - `docs/sparse-hybrid-implementation.md` — sparse/hybrid track
 

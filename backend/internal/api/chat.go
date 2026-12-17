@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -126,6 +127,12 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	if !s.chatEnabled(w) {
 		return
 	}
+	// NAI diagnostics: log inbound Origin (never forwarded)
+	if o := r.Header.Get("Origin"); o != "" {
+		log.Printf("[NAI] inbound GET /api/v1/chat/models Origin present: %q — not forwarded to NAI", llm.Redact(o, ""))
+	} else {
+		log.Printf("[NAI] inbound GET /api/v1/chat/models Origin absent — not forwarded to NAI")
+	}
 	token, ok := s.resolveAuthToken(w, r)
 	if !ok {
 		return
@@ -148,6 +155,11 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 func (s *Server) chatCheckModel(w http.ResponseWriter, r *http.Request) {
 	if !s.chatEnabled(w) {
 		return
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		log.Printf("[NAI] inbound POST /api/v1/chat/check-model Origin present: %q — not forwarded to NAI", llm.Redact(o, ""))
+	} else {
+		log.Printf("[NAI] inbound POST /api/v1/chat/check-model Origin absent — not forwarded to NAI")
 	}
 	token, ok := s.resolveAuthToken(w, r)
 	if !ok {
@@ -177,6 +189,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !s.chatEnabled(w) {
 		return
 	}
+	if o := r.Header.Get("Origin"); o != "" {
+		log.Printf("[NAI] inbound POST /api/v1/chat Origin present: %q model=%q — not forwarded to NAI", llm.Redact(o, ""), llm.Redact(r.Header.Get("X-Model"), ""))
+	} else {
+		log.Printf("[NAI] inbound POST /api/v1/chat Origin absent — not forwarded to NAI")
+	}
 	token, ok := s.resolveAuthToken(w, r)
 	if !ok {
 		return
@@ -198,6 +215,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeCoded(w, http.StatusBadRequest, "token_in_message", "Your message contains your NuToken. It was not sent. Remove it and enter the token only in the token field.", nil)
 		return
 	}
+	log.Printf("[NAI] chat turn model=%q session=%s — outbound POST /chat/completions will follow (Origin not forwarded)", llm.Redact(req.Model, token), req.SessionID)
 	res, err := s.Chat.Send(r.Context(), req.SessionID, token, req.Model, req.Message)
 	if err != nil {
 		writeChatError(w, err, token)

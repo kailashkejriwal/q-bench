@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -443,7 +444,8 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 	if payload != nil {
 		rd = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, rd)
+	fullURL := strings.TrimRight(c.BaseURL, "/") + path
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, rd)
 	if err != nil {
 		return nil, nil, &Error{Kind: KindUnavailable, Detail: "invalid gateway URL"}
 	}
@@ -452,12 +454,19 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	// Do not forward browser Origin header to NAI; verified contract does not require it.
+	// Outbound Origin is intentionally absent. See docs/VM_DEPLOYMENT.md for Origin handling.
 	hc := c.HTTP
 	if hc == nil {
 		hc = http.DefaultClient
 	}
+	// Emit NAI diagnostics to terminal (via backend stdout/stderr) — never include NuToken/cookies/prompts
+	selectedModel := extractModel(payload)
+	originNote := "Origin header: not forwarded to NAI (browser Origin not sent upstream; verified contract does not require it)"
 	resp, err := hc.Do(req)
 	if err != nil {
+		// Diagnostics for transport failure
+		log.Printf("[NAI] %s %s model=%s — transport error: %v; %s", method, path, selectedModel, Redact(err.Error(), token), originNote)
 		switch {
 		case errors.Is(ctx.Err(), context.Canceled):
 			return nil, nil, &Error{Kind: KindCancelled}
@@ -469,14 +478,20 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
+		corr := correlationID(resp.Header)
+		log.Printf("[NAI] %s %s model=%s status=%d corr=%s — body read error; %s body=%s", method, path, selectedModel, resp.StatusCode, corr, originNote, boundedBody(body, token))
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, nil, &Error{Kind: KindTimeout}
 		}
 		return nil, nil, &Error{Kind: KindUnavailable, Detail: "gateway response was interrupted"}
 	}
+	corr := correlationID(resp.Header)
+	bounded := boundedBody(body, token)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		log.Printf("[NAI] %s %s model=%s status=%d corr=%s — error; %s upstream=%q body=%s", method, path, selectedModel, resp.StatusCode, corr, originNote, Redact(upstreamMessage(body), token), bounded)
 		return nil, nil, classify(resp.StatusCode, Redact(upstreamMessage(body), token))
 	}
+	log.Printf("[NAI] %s %s model=%s status=%d corr=%s — ok; %s body=%s", method, path, selectedModel, resp.StatusCode, corr, originNote, bounded)
 	return body, resp.Header, nil
 }
 
@@ -596,4 +611,58 @@ func Redact(s, token string) string {
 		s = strings.ReplaceAll(s, token, "[redacted]")
 	}
 	return bearerRE.ReplaceAllString(s, "${1}[redacted]")
+}
+
+// extractModel returns the model ID from a chat payload, if present.
+func extractModel(payload []byte) string {
+	if len(payload) == 0 {
+		return "-"
+	}
+	var v struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(payload, &v); err == nil && v.Model != "" {
+		return v.Model
+	}
+	return "-"
+}
+
+// correlationID returns the first gateway correlation/request ID header, if any.
+func correlationID(h http.Header) string {
+	for _, k := range []string{"x-request-id", "x-correlation-id", "x-nai-request-id", "x-requestid", "request-id", "x-amz-request-id", "x-ms-request-id"} {
+		if v := strings.TrimSpace(h.Get(k)); v != "" {
+			return v
+		}
+	}
+	// Also check case-insensitive for "X-Request-Id" variants via canonical
+	if v := h.Get("X-Request-Id"); v != "" {
+		return v
+	}
+	return "-"
+}
+
+// boundedBody returns a truncated, redacted snippet of the response body for diagnostics.
+func boundedBody(body []byte, token string) string {
+	if len(body) == 0 {
+		return "-"
+	}
+	s := string(body)
+	// Never include raw tokens; redact
+	s = Redact(s, token)
+	// Sanitize control chars
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	const max = 500
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max]) + "…"
+	}
+	if s == "" {
+		return "-"
+	}
+	return s
 }

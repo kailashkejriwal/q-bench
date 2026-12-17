@@ -29,35 +29,55 @@ assert_contains "$(grep -n 'WorkingDirectory for the backend service is' "$SCRIP
 if [[ -f "$ROOT/backend/config/schema.json" ]]; then echo "  ✓ backend/config/schema.json exists in repo"; PASS=$((PASS+1)); else echo "  ✗ backend/config/schema.json missing in repo"; FAIL=$((FAIL+1)); fi
 
 echo ""
-echo "== Test 2: systemd WorkingDirectory set to backend/ =="
-assert_contains "$(grep -n "WorkingDirectory=\$ROOT/backend" "$SCRIPT" | head)" "WorkingDirectory=\$ROOT/backend" "systemd backend WorkingDirectory=\$ROOT/backend"
-# Ensure only backend unit has backend cwd, UI/proxy stay at ROOT (ignore comments)
-backend_wd_count="$(grep -v "^[[:space:]]*#" "$SCRIPT" | grep -c "WorkingDirectory=\$ROOT/backend" || true)"
-if [[ "$backend_wd_count" == "1" ]]; then echo "  ✓ exactly one backend WorkingDirectory (not UI/proxy)"; PASS=$((PASS+1)); else echo "  ✗ expected 1 backend WorkingDirectory, got $backend_wd_count"; FAIL=$((FAIL+1)); fi
-assert_contains "$(grep -v "^[[:space:]]*#" "$SCRIPT" | grep -n "WorkingDirectory=\$ROOT" | head)" "WorkingDirectory=\$ROOT" "UI/proxy WorkingDirectory stays at \$ROOT"
-
-echo ""
-echo "== Test 3: nohup/fallback sets backend cwd to backend/ without changing launcher cwd =="
-# Fallback should cd inside bash -c subprocess, not in launcher
+echo "== Test 2: foreground backend WorkingDirectory via bash -c cd wrapper =="
+assert_contains "$(grep -n "bash -c 'cd" "$SCRIPT" | head)" "bash -c 'cd" "foreground uses bash -c cd wrapper for backend"
 assert_contains "$(grep -n "Backend must run with WorkingDirectory" "$SCRIPT" | head)" "WorkingDirectory=\$ROOT/backend" "comment explains backend cwd requirement"
 assert_contains "$(grep -n "Launcher cwd stays unchanged" "$SCRIPT" | head)" "Launcher cwd stays unchanged" "comment notes launcher cwd unchanged"
-# The nohup line should use bash -c 'cd "$1" && exec "$2"' with backend as args
-assert_contains "$(grep -n "bash -c 'cd" "$SCRIPT" | head)" "bash -c 'cd" "fallback uses bash -c cd wrapper"
-assert_contains "$(grep -n "start_nohup \"qbench-backend\"" "$SCRIPT" | head)" "qbench-backend" "fallback still uses start_nohup for backend"
 # Ensure fallback passes backend dir and binary as args to bash -c
-if grep -q 'bash -c.*cd.*\$ROOT/backend.*\$ROOT/backend/bin/qbench-server' "$SCRIPT"; then echo "  ✓ fallback passes backend dir and binary to bash -c"; PASS=$((PASS+1)); else echo "  ✗ fallback bash -c missing backend dir/binary args"; FAIL=$((FAIL+1)); fi
+if grep -q 'bash -c.*cd.*\$ROOT/backend.*\$ROOT/backend/bin/qbench-server' "$SCRIPT"; then echo "  ✓ foreground passes backend dir and binary to bash -c"; PASS=$((PASS+1)); else echo "  ✗ foreground bash -c missing backend dir/binary args"; FAIL=$((FAIL+1)); fi
 # Ensure we do not cd in launcher itself (no top-level cd "$ROOT/backend" outside of bash -c)
 if grep -qE '^\s*cd "\$ROOT/backend"' "$SCRIPT"; then echo "  ✗ launcher would change its own cwd (bare cd)"; FAIL=$((FAIL+1)); else echo "  ✓ launcher does not cd itself (only subprocess)"; PASS=$((PASS+1)); fi
+# Foreground mode: no systemd units
+assert_not_contains "$(grep -v "^[[:space:]]*#" "$SCRIPT" || true)" "systemd" "no systemd units in foreground mode (except comment)"
+assert_not_contains "$(grep -v "^[[:space:]]*#" "$SCRIPT" || true)" "WorkingDirectory=" "no systemd WorkingDirectory directives (foreground uses bash -c instead)"
 
 echo ""
-echo "== Test 4: existing env/logging/data preserved ==="
-# Backend still gets env via export + inherits, logs via BACKEND_LOG, data via QBENCH_DATA_DIR
+echo "== Test 3: foreground logging — UI/proxy suppressed, backend streams, no log/pid files =="
+assert_contains "$(grep -n "CHILD_PIDS" "$SCRIPT" | head)" "CHILD_PIDS" "tracks child PIDs in shell array"
+assert_contains "$(grep -n "cleanup_children" "$SCRIPT" | head)" "cleanup_children" "defines cleanup_children for signal handling"
+assert_contains "$(grep -n "handle_signal" "$SCRIPT" | head)" "handle_signal" "defines signal handler"
+assert_contains "$(grep -n "trap.*INT" "$SCRIPT" | head)" "trap.*INT" "traps SIGINT"
+assert_contains "$(grep -n "trap.*TERM" "$SCRIPT" | head)" "trap.*TERM" "traps SIGTERM"
+assert_contains "$(grep -n "trap.*HUP" "$SCRIPT" | head)" "trap.*HUP" "traps SIGHUP"
+assert_contains "$(grep -n "Backend logs" "$SCRIPT" | head)" "Backend logs" "announces backend log streaming"
+assert_contains "$(grep -n ">/dev/null 2>&1 &" "$SCRIPT" | head)" ">/dev/null 2>&1 &" "UI/proxy suppressed to /dev/null"
+assert_not_contains "$(cat "$SCRIPT")" "nohup" "no nohup in foreground mode"
+assert_not_contains "$(cat "$SCRIPT")" "disown" "no disown in foreground mode"
+assert_not_contains "$(cat "$SCRIPT")" "BACKEND_LOG=" "no BACKEND_LOG file creation"
+assert_not_contains "$(cat "$SCRIPT")" "PIDFILE=" "no PIDFILE creation"
+assert_not_contains "$(cat "$SCRIPT")" "LOG_DIR=" "no LOG_DIR creation for service logs"
+# Ensure we still preserve critical env
 assert_contains "$(grep -n "export QBENCH_ADDR" "$SCRIPT" | head)" "QBENCH_ADDR" "QBENCH_ADDR still exported"
 assert_contains "$(grep -n "export QBENCH_DATA_DIR" "$SCRIPT" | head)" "QBENCH_DATA_DIR" "QBENCH_DATA_DIR still exported"
-assert_contains "$(grep -n "BACKEND_LOG" "$SCRIPT" | head)" "BACKEND_LOG" "backend logging path preserved"
-assert_contains "$(grep -n "ReadWritePaths.*DATA_DIR" "$SCRIPT" | head)" "ReadWritePaths" "systemd ReadWritePaths preserved"
-# Ensure no change to UI/proxy env
 assert_contains "$(grep -n "NEXT_PUBLIC_BENCH_API_BASE" "$SCRIPT" | head)" "NEXT_PUBLIC_BENCH_API_BASE" "UI env preserved"
+assert_contains "$(grep -n "wait.*BACKEND_PID" "$SCRIPT" | head)" "wait.*BACKEND_PID" "foreground wait on backend PID"
+
+echo ""
+echo "== Test 4: startup failure cleanup and foreground invariants =="
+# Startup failures must cleanup children and not delete user data
+assert_contains "$(grep -n "cleanup_children" "$SCRIPT" | head)" "cleanup_children" "cleanup_children defined"
+assert_contains "$(grep -n "error: qbench-backend failed to start" "$SCRIPT" | head)" "qbench-backend failed to start" "backend startup failure message"
+assert_contains "$(grep -n "error: qbench-ui failed to start" "$SCRIPT" | head)" "qbench-ui failed to start" "UI startup failure message"
+assert_contains "$(grep -n "error: qbench-proxy failed to start" "$SCRIPT" | head)" "qbench-proxy failed to start" "proxy startup failure message"
+assert_not_contains "$(cat "$SCRIPT")" "rm -rf.*DATA_DIR" "never deletes DATA_DIR on startup failure"
+assert_not_contains "$(cat "$SCRIPT")" "rm -rf.*LOG_DIR" "never deletes logs on startup failure"
+assert_not_contains "$(cat "$SCRIPT")" "docker.*prune" "never runs docker prune"
+assert_contains "$(grep -n "never deletes.*datasets" "$SCRIPT" | head)" "never deletes" "comment about never deleting user data preserved"
+# Ensure we don't create log files/pid files even on success path
+assert_not_contains "$(grep -v "^[[:space:]]*#" "$SCRIPT" || true)" ">>.*\.log" "no log file appending in foreground mode"
+assert_not_contains "$(grep -v "^[[:space:]]*#" "$SCRIPT" || true)" "\.pid" "no pid file handling in foreground mode"
+# Ensure foreground mode announces Ctrl-C handling
+assert_contains "$(grep -n "Ctrl-C" "$SCRIPT" | head)" "Ctrl-C" "documents Ctrl-C graceful stop"
 
 echo ""
 echo "== Test 5: start from repo root and another directory (dry-run, ROOT derived from script location) =="

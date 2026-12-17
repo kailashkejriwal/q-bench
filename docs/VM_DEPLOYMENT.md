@@ -36,18 +36,18 @@ What it does idempotently (safe to re-run, never deletes datasets/reports):
 2. Check disk (`/` ≥1 GiB, `/data` ≥5 GiB rec) — fails fast if full, prefers `/data` for checkout/caches/temp (`TMPDIR=/data/tmp`, `NPM_CONFIG_CACHE`, `GOCACHE`); verify writable dirs before builds.
 3. Check tools: `git`, `curl`, port tool, `openssl`; for `node`/`npm`/`go` verify versions from repo (`package.json`/`go.mod`) and if missing/outdated only install from Nutanix-approved trusted source into `QBENCH_RUNTIME_DIR` (`/data/qbench-runtimes`) with `--install`, never replacing system runtimes or adding unapproved repos — otherwise stop with blocker from `docs/VM_APPROVED_RUNTIMES.md`; OS name alone never bypasses package-source checks.
 4. `npm ci` (reproducible) + `npm run build` (not `next dev`) with `NEXT_PUBLIC_BENCH_API_BASE=/api/v1` (relative), `go build -o backend/bin/qbench-server`.
-5. Create `QBENCH_DATA_DIR` (`/var/lib/qbench` if writable else `$HOME/qbench-data`; override with `QBENCH_DATA_DIR`) and `logs` with safe permissions.
+5. Create `QBENCH_DATA_DIR` (`/var/lib/qbench` if writable else `$HOME/qbench-data`; override with `QBENCH_DATA_DIR`) with safe permissions — never delete datasets/runs. No log files or log directories are created (foreground mode).
 6. Verify ports free (`3000`, `3001`, `8080`), `docker info`, `qdrant/qdrant:v1.13.4` present or pull from approved registry.
 7. TLS: use `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` if set; else generate self-signed with SAN for discovered host/IP (pilot only).
-8. Start `qbench-backend` (`QBENCH_ADDR=127.0.0.1:8080`, `QBENCH_CORS_ORIGINS` includes `QBENCH_PUBLIC_ORIGIN`), `qbench-ui` (`127.0.0.1:3001`), `qbench-proxy` (`:3000` HTTPS if cert else HTTP) via systemd if available (root + `/run/systemd/system`) else nohup pidfiles surviving SSH exit.
-9. Health checks: `127.0.0.1:8080/healthz` + `127.0.0.1:3001` + `https://<VM>:3000/healthz` and `/api/v1/schema` via proxy; print URL, status, log locations. No secrets printed. Firewall/NAT diagnostics only (never auto-configure).
+8. Start `qbench-backend` (`QBENCH_ADDR=127.0.0.1:8080`, `QBENCH_CORS_ORIGINS` includes `QBENCH_PUBLIC_ORIGIN`), `qbench-ui` (`127.0.0.1:3001`), `qbench-proxy` (`:3000` HTTPS if cert else HTTP) in foreground: backend logs stream to this terminal (only backend visible), UI/proxy are suppressed children (no log files, no pid files, no systemd/nohup). On Ctrl-C/SIGTERM/SIGHUP/SSH close, only children started here are stopped gracefully.
+9. Health checks: `127.0.0.1:8080/healthz` + `127.0.0.1:3001` + `https://<VM>:3000/healthz` and `/api/v1/schema` via proxy; print URL and status. No secrets printed. Firewall/NAT diagnostics only (never auto-configure). Backend NAI diagnostics (method/endpoint, Origin presence/value, model, status, correlation ID, bounded body) stream to same terminal, redacted.
 
 ## Lifecycle
 
 ```bash
-./status.vm.sh   # systemd or pid status + ports + health + docker + disk
-./logs.vm.sh     # journalctl or tail -F logs/*.log (redacts Authorization/Cookie/X-NuToken)
-./stop.vm.sh     # stop all (idempotent)
+./start.vm.sh    # foreground: streams backend logs only (Ctrl-C to stop gracefully)
+./status.vm.sh   # ports + health + docker + disk (no pidfiles/systemd)
+./stop.vm.sh     # stop leaked children by port (primary stop is Ctrl-C in start terminal, idempotent)
 ```
 
 Restart/upgrade is non-destructive: code rebuild keeps `QBENCH_DATA_DIR/datasets` (verified cache, resumable via `manifest.json`) and `runs/{id}/spec.json state.json events.jsonl report.json` (crash-nonterminal marked failed, containers `qbench.managed=true` removed on boot).
@@ -59,7 +59,7 @@ Restart/upgrade is non-destructive: code rebuild keeps `QBENCH_DATA_DIR/datasets
 | `QBENCH_PUBLIC_ORIGIN` | `https://<discoveredHost>:3000` | Public origin for browser/CORS (must be https for org use). Set explicitly for DNS/ IP. Validated as https://… |
 | `QBENCH_PUBLIC_PORT` | `3000` | Proxy listen port |
 | `QBENCH_ADDR` | `127.0.0.1:8080` | Go listen (loopback only behind proxy; never `0.0.0.0:8080` when proxied) |
-| `QBENCH_DATA_DIR` | `/var/lib/qbench` → `~/qbench-data` → `./data` | Persistent datasets/runs/logs outside clone |
+| `QBENCH_DATA_DIR` | `/var/lib/qbench` → `~/qbench-data` → `./data` | Persistent datasets/runs outside clone (no log files; logs are foreground only) |
 | `QBENCH_TLS_CERT`/`QBENCH_TLS_KEY` | `$DATA_DIR/certs/tls.crt/.key` | Trusted cert+key; if missing, self-signed pilot cert generated |
 | `QBENCH_CORS_ORIGINS` | `$PUBLIC_ORIGIN` | Browser origins allowed (never `*` with cookies) |
 | `QBENCH_MAX_CONCURRENT_RUNS` | `1` | Concurrent heavy runs queued; 409/429 beyond limit |
@@ -91,7 +91,7 @@ ss -ltnp | grep qbenc  # only 3000 on 0.0.0.0, 3001/8080 on 127.0.0.1
 ## Troubleshooting
 
 - **Port in use:** `lsof -i :3000` or `ss -ltnp sport = :3000`; set `QBENCH_PUBLIC_PORT`.
-- **Health fails:** `cat $LOG_DIR/backend.log $LOG_DIR/ui.log $LOG_DIR/proxy.log`; `docker info`; `df -h $QBENCH_DATA_DIR`.
+- **Health fails:** check foreground terminal for backend logs (only backend visible); `docker info`; `df -h $QBENCH_DATA_DIR`; UI/proxy logs are suppressed by design.
 - **CORS errors:** browser console Origin `https://<VM>:3000` must match `QBENCH_PUBLIC_ORIGIN` / `QBENCH_CORS_ORIGINS`; never `*` with `credentials:include`.
 - **TLS browser warning:** self-signed pilot cert — `curl -k` works but browser warns; provision trusted cert with IP/DNS SAN.
 - **NAI unavailable/invalid token:** UI shows `mode: live`, gateway unreachable, or `invalid_token`; check `QBENCH_LLM_API_BASE` and per-user `POST /api/v1/auth/session` (401/403 → re-enter NuToken). `QBENCH_LLM_ENABLED` is deprecated and ignored.
@@ -102,7 +102,7 @@ ss -ltnp | grep qbenc  # only 3000 on 0.0.0.0, 3001/8080 on 127.0.0.1
 
 - Proxy `proxy_buffering off`, `proxy_read_timeout 3600s` for SSE; `Vary: Origin`, `Allow-Credentials: true`.
 - Backend/UI never on public interface; `DOCKER_HOST` never TCP; Docker socket group only to `qbench`.
-- Logs redact `Authorization`, `Cookie: qbench_session`, `X-NuToken`, bodies, prompts.
+- Backend NAI diagnostics to terminal redact `Authorization`, `Cookie: qbench_session`, `X-NuToken`, tokens, and bound bodies; inbound `Origin` presence/value logged but never forwarded to NAI (verified contract does not require browser Origin).
 - `healthz` never discloses credentials.
 
 ## Out of scope
