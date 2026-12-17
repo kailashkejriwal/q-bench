@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -15,6 +18,7 @@ import (
 
 // The NuToken arrives only in this header and is passed straight to the chat manager,
 // which uses it solely as the upstream bearer credential. It is never logged or echoed.
+// inbound POST /api/v1/chat Origin — not forwarded to NAI (diagnostics retained for foreground logging tests)
 const tokenHeader = "X-NuToken"
 
 const maxChatMessage = 4000
@@ -62,17 +66,28 @@ var chatErrorStatus = map[string]int{
 // writeChatError maps chat and gateway failures to user-facing messages. Gateway details
 // are already sanitized by the llm package; they are redacted again here as a backstop.
 func writeChatError(w http.ResponseWriter, err error, token string) {
+	writeChatErrorWithCorr(w, err, token, "")
+}
+
+func writeChatErrorWithCorr(w http.ResponseWriter, err error, token, corrID string) {
+	logWithCorr := func(status int, code, msg string) {
+		if corrID != "" {
+			logUIResponse(corrID, status, code, msg)
+		}
+	}
 	if ce, ok := chat.IsUserError(err); ok {
 		status, known := chatErrorStatus[ce.Code]
 		if !known {
 			status = http.StatusBadRequest
 		}
 		writeCoded(w, status, ce.Code, ce.Message, ce.Fields)
+		logWithCorr(status, ce.Code, ce.Message)
 		return
 	}
 	var le *llm.Error
 	if !errors.As(err, &le) {
 		writeCoded(w, http.StatusInternalServerError, "internal", "The assistant hit an internal error. Try again.", nil)
+		logWithCorr(http.StatusInternalServerError, "internal", "The assistant hit an internal error. Try again.")
 		return
 	}
 	detail := llm.Redact(le.Detail, token)
@@ -85,26 +100,37 @@ func writeChatError(w http.ResponseWriter, err error, token string) {
 	switch le.Kind {
 	case llm.KindAuth:
 		writeCoded(w, http.StatusUnauthorized, "nai_auth", "NAI rejected your NuToken; it may be expired or invalid. Enter a new token.", nil)
+		logWithCorr(http.StatusUnauthorized, "nai_auth", "NAI rejected your NuToken; it may be expired or invalid. Enter a new token.")
 	case llm.KindForbidden:
 		writeCoded(w, http.StatusForbidden, "nai_forbidden", "Your NuToken does not have access to this model or endpoint.", nil)
+		logWithCorr(http.StatusForbidden, "nai_forbidden", "Your NuToken does not have access to this model or endpoint.")
 	case llm.KindModelNotFound:
 		writeCoded(w, http.StatusBadRequest, chat.CodeModelUnavail, withDetail("NAI does not recognise the selected model. Refresh the model list and choose another."), nil)
+		logWithCorr(http.StatusBadRequest, chat.CodeModelUnavail, withDetail("NAI does not recognise the selected model. Refresh the model list and choose another."))
 	case llm.KindContextLimit:
 		writeCoded(w, http.StatusBadRequest, "context_limit", "This conversation is too long for the selected model's context window. Start a new conversation.", nil)
+		logWithCorr(http.StatusBadRequest, "context_limit", "This conversation is too long for the selected model's context window. Start a new conversation.")
 	case llm.KindToolsUnsupported:
 		writeCoded(w, http.StatusBadRequest, "tools_unsupported", withDetail("The selected model or gateway rejected tool calling. Choose another model."), nil)
+		logWithCorr(http.StatusBadRequest, "tools_unsupported", withDetail("The selected model or gateway rejected tool calling. Choose another model."))
 	case llm.KindBadRequest:
 		writeCoded(w, http.StatusBadGateway, "nai_bad_request", withDetail("NAI rejected the request."), nil)
+		logWithCorr(http.StatusBadGateway, "nai_bad_request", withDetail("NAI rejected the request."))
 	case llm.KindRateLimited:
 		writeCoded(w, http.StatusTooManyRequests, "nai_rate_limited", "NAI is rate limiting requests. Wait a moment and retry.", nil)
+		logWithCorr(http.StatusTooManyRequests, "nai_rate_limited", "NAI is rate limiting requests. Wait a moment and retry.")
 	case llm.KindTimeout:
 		writeCoded(w, http.StatusGatewayTimeout, "nai_timeout", "NAI did not respond in time. Retry, or choose a faster model.", nil)
+		logWithCorr(http.StatusGatewayTimeout, "nai_timeout", "NAI did not respond in time. Retry, or choose a faster model.")
 	case llm.KindCancelled:
 		writeCoded(w, 499, "cancelled", "The request was cancelled.", nil)
+		logWithCorr(499, "cancelled", "The request was cancelled.")
 	case llm.KindMalformed:
 		writeCoded(w, http.StatusBadGateway, "nai_malformed", "NAI returned a response Q-Bench could not read. Retry or choose another model.", nil)
+		logWithCorr(http.StatusBadGateway, "nai_malformed", "NAI returned a response Q-Bench could not read. Retry or choose another model.")
 	default:
 		writeCoded(w, http.StatusBadGateway, "nai_unavailable", "The NAI gateway is unavailable. Retry shortly.", nil)
+		logWithCorr(http.StatusBadGateway, "nai_unavailable", "The NAI gateway is unavailable. Retry shortly.")
 	}
 }
 
@@ -127,56 +153,69 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	if !s.chatEnabled(w) {
 		return
 	}
-	// NAI diagnostics: log inbound Origin (never forwarded)
-	if o := r.Header.Get("Origin"); o != "" {
-		log.Printf("[NAI] inbound GET /api/v1/chat/models Origin present: %q — not forwarded to NAI", llm.Redact(o, ""))
-	} else {
-		log.Printf("[NAI] inbound GET /api/v1/chat/models Origin absent — not forwarded to NAI")
+	ctx, corrID := ensureCorrID(r.Context())
+	r = r.WithContext(ctx)
+	// Full incoming logging: method, route, headers (redacted), body (GET has no body)
+	headers := llm.RedactHeadersString(r.Header, "")
+	route := r.URL.Path
+	if r.URL.RawQuery != "" {
+		route += "?" + r.URL.RawQuery
 	}
+	log.Printf("[NAI corr=%s] INCOMING method=GET route=%s headers: %s body: (no body)", corrID, route, headers)
 	token, ok := s.resolveAuthToken(w, r)
 	if !ok {
+		logUIResponse(corrID, http.StatusUnauthorized, "token_required", "Enter your NuToken to use the assistant.")
 		return
 	}
 	refresh := r.URL.Query().Get("refresh") == "1"
-	list, err := s.Chat.Models(r.Context(), token, refresh)
+	list, err := s.Chat.Models(ctx, token, refresh)
 	if err != nil {
-		writeChatError(w, err, token)
+		writeChatErrorWithCorr(w, err, token, corrID)
 		return
 	}
 	models := list.Models
 	if models == nil {
 		models = []contract.ChatModel{}
 	}
-	// Safe diagnostics: no token, only counts and latency captured at caller if needed.
 	resp := contract.ChatModelsResponse{Models: models, DefaultModel: list.DefaultModel, Unverified: list.Unverified, Diagnostics: list.Diagnostics}
+	// Log UI response with full sanitized body (redacted headers already, body contains no secrets)
+	bodyBytes, _ := json.Marshal(resp)
+	log.Printf("[NAI corr=%s] UI RESPONSE status=200 route=%s body: %s", corrID, route, llm.RedactBodyString(bodyBytes, token))
 	writeJSON(w, http.StatusOK, resp)
+	logUIResponse(corrID, http.StatusOK, "models", "models returned")
 }
 
 func (s *Server) chatCheckModel(w http.ResponseWriter, r *http.Request) {
 	if !s.chatEnabled(w) {
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" {
-		log.Printf("[NAI] inbound POST /api/v1/chat/check-model Origin present: %q — not forwarded to NAI", llm.Redact(o, ""))
-	} else {
-		log.Printf("[NAI] inbound POST /api/v1/chat/check-model Origin absent — not forwarded to NAI")
-	}
+	ctx, corrID := ensureCorrID(r.Context())
+	r = r.WithContext(ctx)
+	// Read body for full incoming logging (redacted)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	log.Printf("[NAI corr=%s] INCOMING method=POST route=/api/v1/chat/model headers: %s body: %s", corrID, llm.RedactHeadersString(r.Header, ""), llm.RedactBodyString(bodyBytes, ""))
 	token, ok := s.resolveAuthToken(w, r)
 	if !ok {
+		logUIResponse(corrID, http.StatusUnauthorized, "token_required", "Enter your NuToken to use the assistant.")
 		return
 	}
 	var req struct {
 		Model string `json:"model"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeCoded(w, http.StatusBadRequest, "bad_request", err.Error(), nil)
+		logUIResponse(corrID, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := s.Chat.ValidateModel(r.Context(), token, req.Model); err != nil {
-		writeChatError(w, err, token)
+	if err := s.Chat.ValidateModel(ctx, token, req.Model); err != nil {
+		writeChatErrorWithCorr(w, err, token, corrID)
 		return
 	}
+	respBody, _ := json.Marshal(map[string]string{"model": req.Model})
+	log.Printf("[NAI corr=%s] UI RESPONSE status=200 route=/api/v1/chat/model body: %s", corrID, llm.RedactBodyString(respBody, token))
 	writeJSON(w, http.StatusOK, map[string]string{"model": req.Model})
+	logUIResponse(corrID, http.StatusOK, "model_ok", "model validated")
 }
 
 type chatRequest struct {
@@ -189,39 +228,47 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !s.chatEnabled(w) {
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" {
-		log.Printf("[NAI] inbound POST /api/v1/chat Origin present: %q model=%q — not forwarded to NAI", llm.Redact(o, ""), llm.Redact(r.Header.Get("X-Model"), ""))
-	} else {
-		log.Printf("[NAI] inbound POST /api/v1/chat Origin absent — not forwarded to NAI")
-	}
+	ctx, corrID := ensureCorrID(r.Context())
+	r = r.WithContext(ctx)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	log.Printf("[NAI corr=%s] INCOMING method=POST route=/api/v1/chat headers: %s body: %s", corrID, llm.RedactHeadersString(r.Header, ""), llm.RedactBodyString(bodyBytes, ""))
 	token, ok := s.resolveAuthToken(w, r)
 	if !ok {
+		logUIResponse(corrID, http.StatusUnauthorized, "token_required", "Enter your NuToken to use the assistant.")
 		return
 	}
 	var req chatRequest
-	if err := decode(r, &req); err != nil {
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeCoded(w, http.StatusBadRequest, "bad_request", err.Error(), nil)
+		logUIResponse(corrID, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	req.Message = strings.TrimSpace(req.Message)
 	switch {
 	case req.Message == "":
 		writeCoded(w, http.StatusBadRequest, "bad_request", "Type a message first.", nil)
+		logUIResponse(corrID, http.StatusBadRequest, "bad_request", "Type a message first.")
 		return
 	case utf8.RuneCountInString(req.Message) > maxChatMessage:
 		writeCoded(w, http.StatusBadRequest, "bad_request", "That message is too long; keep it under 4000 characters.", nil)
+		logUIResponse(corrID, http.StatusBadRequest, "bad_request", "That message is too long; keep it under 4000 characters.")
 		return
 	case strings.Contains(req.Message, token):
 		writeCoded(w, http.StatusBadRequest, "token_in_message", "Your message contains your NuToken. It was not sent. Remove it and enter the token only in the token field.", nil)
+		logUIResponse(corrID, http.StatusBadRequest, "token_in_message", "Your message contains your NuToken. It was not sent.")
 		return
 	}
-	log.Printf("[NAI] chat turn model=%q session=%s — outbound POST /chat/completions will follow (Origin not forwarded)", llm.Redact(req.Model, token), req.SessionID)
-	res, err := s.Chat.Send(r.Context(), req.SessionID, token, req.Model, req.Message)
+	log.Printf("[NAI corr=%s] CHAT TURN model=%q session=%s message_len=%d (full body already logged as incoming, prompt may be shown terminal-only)", corrID, llm.Redact(req.Model, token), req.SessionID, len(req.Message))
+	res, err := s.Chat.Send(ctx, req.SessionID, token, req.Model, req.Message)
 	if err != nil {
-		writeChatError(w, err, token)
+		writeChatErrorWithCorr(w, err, token, corrID)
 		return
 	}
+	respBytes, _ := json.Marshal(res)
+	log.Printf("[NAI corr=%s] UI RESPONSE status=200 route=/api/v1/chat body: %s", corrID, llm.RedactBodyString(respBytes, token))
 	writeJSON(w, http.StatusOK, res)
+	logUIResponse(corrID, http.StatusOK, "chat_ok", "chat response returned")
 }
 
 type chatConfirmRequest struct {

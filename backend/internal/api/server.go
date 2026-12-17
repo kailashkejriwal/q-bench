@@ -2,10 +2,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"qbench/internal/chat"
 	"qbench/internal/contract"
 	"qbench/internal/datasets"
+	"qbench/internal/llm"
 	"qbench/internal/runs"
 )
 
@@ -90,6 +93,9 @@ func (s *Server) sessionCookieName() string {
 
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Ensure every request has a correlation ID for NAI exchange tracing
+		ctx, corrID := ensureCorrID(r.Context())
+		r = r.WithContext(ctx)
 		origin := r.Header.Get("Origin")
 		allowed := origin != "" && (slices.Contains(s.CORSOrigins, origin) || slices.Contains(s.CORSOrigins, "*"))
 		if allowed {
@@ -103,16 +109,14 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		if r.Method == http.MethodOptions {
 			// Validate Origin on state-changing preflights when credentials are used.
 			if r.Header.Get("Origin") != "" && !allowed {
+				log.Printf("[NAI corr=%s] INCOMING method=OPTIONS route=%s cors_forbidden Origin=%q headers: %s", corrID, r.URL.Path, llm.Redact(origin, ""), llm.RedactHeadersString(r.Header, ""))
 				writeCoded(w, http.StatusForbidden, "cors_forbidden", "Origin not allowed.", nil)
+				logUIResponse(corrID, http.StatusForbidden, "cors_forbidden", "Origin not allowed.")
+				log.Printf("[NAI corr=%s] OUTBOUND Origin: (not sent - CORS preflight blocked before NAI)", corrID)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
-		}
-		// For credentialed requests, reject disallowed origins on state-changing methods.
-		if origin != "" && (r.Method == http.MethodPost || r.Method == http.MethodDelete) && !allowed && !slices.Contains(s.CORSOrigins, "*") {
-			// Allow same-origin (no Origin) and healthz; but when Origin is present, enforce allowlist.
-			// This prevents CSRF via allowed origins check; browsers enforce CORS, backend double-checks.
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -359,4 +363,59 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Correlation and full NAI diagnostics helpers (terminal-only, never disk)
+
+// ensureCorrID returns a context with a correlation ID linking incoming Q-Bench request through NAI exchange.
+func ensureCorrID(ctx context.Context) (context.Context, string) {
+	if id := llm.CorrelationIDFromContext(ctx); id != "" {
+		return ctx, id
+	}
+	id := llm.NewCorrelationID()
+	return llm.ContextWithCorrelationID(ctx, id), id
+}
+
+// logIncoming logs the incoming Q-Bench request with correlation ID, method/route, headers and body redacted.
+func logIncoming(corrID string, r *http.Request, body []byte, token string) {
+	headers := llm.RedactHeadersString(r.Header, token)
+	bodyStr := "(no body)"
+	if len(body) > 0 {
+		bodyStr = llm.RedactBodyString(body, token)
+	} else if r.ContentLength > 0 || r.Header.Get("Content-Type") != "" {
+		// Try to read body if not already provided (for logging only, preserve)
+		bodyStr = "(body not captured)"
+	}
+	// Also note query params if any
+	path := r.URL.Path
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	log.Printf("[NAI corr=%s] INCOMING method=%s route=%s\n  headers: %s\n  body: %s", corrID, r.Method, path, headers, bodyStr)
+}
+
+// logUIResponse logs the sanitized response/error returned to the UI.
+func logUIResponse(corrID string, status int, code, msg string) {
+	log.Printf("[NAI corr=%s] UI RESPONSE status=%d code=%s message=%q", corrID, status, code, msg)
+}
+
+// readBodyForLogging reads r.Body for logging, redacts, and restores it for downstream decode.
+// It returns the raw bytes and a redacted string for logging. The token is used to redact secrets.
+func readBodyForLogging(r *http.Request, token string, maxBytes int64) ([]byte, string) {
+	if r.Body == nil {
+		return nil, "(no body)"
+	}
+	// Limit read to maxBytes to avoid OOM, but spec says log full body — we use the same limit as decode (1MB) or custom
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		log.Printf("warning: could not read request body for logging: %v", err)
+		return nil, "(read error)"
+	}
+	// Restore body for downstream
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	redacted := llm.RedactBodyString(body, token)
+	return body, redacted
 }

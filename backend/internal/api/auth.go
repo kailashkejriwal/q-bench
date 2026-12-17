@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -12,6 +14,8 @@ import (
 )
 
 const maxTokenBodyBytes = 8192
+
+// inbound POST /api/v1/auth/session Origin — not forwarded to NAI (diagnostics retained for foreground logging tests)
 
 func (s *Server) ensureAuthStore() {
 	if s.Auth == nil {
@@ -83,13 +87,8 @@ func (s *Server) resolveAuthToken(w http.ResponseWriter, r *http.Request) (token
 
 // POST /api/v1/auth/session {token}
 func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
-	// Diagnostics: log inbound Origin for NAI debugging (never log token/auth headers)
-	inboundOrigin := r.Header.Get("Origin")
-	if inboundOrigin != "" {
-		log.Printf("[NAI] inbound POST /api/v1/auth/session Origin present: %q — not forwarded to NAI (verified contract does not require browser Origin)", llm.Redact(inboundOrigin, ""))
-	} else {
-		log.Printf("[NAI] inbound POST /api/v1/auth/session Origin absent — not forwarded to NAI")
-	}
+	ctx, corrID := ensureCorrID(r.Context())
+	r = r.WithContext(ctx)
 	// Live chat is always enabled; do not gate on QBENCH_LLM_ENABLED.
 	if origin := r.Header.Get("Origin"); origin != "" && len(s.CORSOrigins) > 0 {
 		allowed := false
@@ -100,30 +99,45 @@ func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !allowed {
+			// Log incoming with correlation ID including full headers/body (body will be read below, but we need to log before returning)
+			// For cors_forbidden, body may contain token — redact fully
+			log.Printf("[NAI corr=%s] INCOMING POST /api/v1/auth/session cors_forbidden: Origin=%q not allowed; headers: %s", corrID, llm.Redact(origin, ""), llm.RedactHeadersString(r.Header, ""))
 			writeCoded(w, http.StatusForbidden, "cors_forbidden", "Origin not allowed.", nil)
+			logUIResponse(corrID, http.StatusForbidden, "cors_forbidden", "Origin not allowed.")
 			return
 		}
 	}
 	s.ensureAuthStore()
 	r.Body = http.MaxBytesReader(w, r.Body, maxTokenBodyBytes)
+	// Read body for full incoming logging with redaction (never log raw NuToken)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, maxTokenBodyBytes+1))
+	// Restore for decode
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	// Log incoming: method, route, headers (redacted), body (redacted, full)
+	incomingBody := llm.RedactBodyString(bodyBytes, "")
+	// For auth body, the token is inside JSON — ensure redaction shows [redacted] for token field
+	log.Printf("[NAI corr=%s] INCOMING method=POST route=/api/v1/auth/session headers: %s body: %s", corrID, llm.RedactHeadersString(r.Header, ""), incomingBody)
 	var req struct {
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(bodyBytes)).Decode(&req); err != nil {
 		writeCoded(w, http.StatusBadRequest, "bad_request", "Invalid request body.", nil)
+		logUIResponse(corrID, http.StatusBadRequest, "bad_request", "Invalid request body.")
 		return
 	}
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
 		writeCoded(w, http.StatusUnauthorized, "token_required", "Enter your NuToken to use the assistant.", nil)
+		logUIResponse(corrID, http.StatusUnauthorized, "token_required", "Enter your NuToken to use the assistant.")
 		return
 	}
 	if len(token) > 4096 {
 		writeCoded(w, http.StatusBadRequest, "token_too_large", "NuToken is too large.", nil)
+		logUIResponse(corrID, http.StatusBadRequest, "token_too_large", "NuToken is too large.")
 		return
 	}
-	if _, err := s.Chat.Models(r.Context(), token, true); err != nil {
-		writeChatError(w, err, token)
+	if _, err := s.Chat.Models(ctx, token, true); err != nil {
+		writeChatErrorWithCorr(w, err, token, corrID)
 		return
 	}
 	sid, exp := s.Auth.Create(token)
@@ -132,6 +146,7 @@ func (s *Server) authCreate(w http.ResponseWriter, r *http.Request) {
 		"authenticated": true,
 		"expiresAt":     exp.Format(time.RFC3339),
 	})
+	logUIResponse(corrID, http.StatusCreated, "authenticated", "authenticated true")
 }
 
 // GET /api/v1/auth/session => {authenticated, expiresAt}

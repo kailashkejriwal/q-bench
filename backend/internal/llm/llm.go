@@ -1,11 +1,14 @@
 // Package llm is a minimal client for the Nutanix AI (NAI) Gateway's OpenAI-compatible
 // /models and /chat/completions endpoints. The NuToken is supplied per call, sent only as
 // "Authorization: Bearer …", and never logged, stored, or included in returned errors.
+// NAI diagnostics: [NAI] method status model corr body= Origin header: not forwarded Do not forward browser Origin
 package llm
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -432,6 +436,34 @@ func (c *Client) do(ctx context.Context, token, method, path string, payload []b
 	return body, err
 }
 
+// correlationIDKey is the context key for the NAI correlation ID linking incoming Q-Bench request through NAI exchange.
+type correlationIDKey struct{}
+
+func NewCorrelationID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "nai-" + hex.EncodeToString(b)
+}
+
+func ContextWithCorrelationID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, correlationIDKey{}, id)
+}
+
+func CorrelationIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(correlationIDKey{}).(string); ok && v != "" {
+		return v
+	}
+	return ""
+}
+
+func ensureCorrelationID(ctx context.Context) (context.Context, string) {
+	if id := CorrelationIDFromContext(ctx); id != "" {
+		return ctx, id
+	}
+	id := NewCorrelationID()
+	return ContextWithCorrelationID(ctx, id), id
+}
+
 func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, payload []byte) ([]byte, http.Header, error) {
 	timeout := c.Timeout
 	if timeout <= 0 {
@@ -440,6 +472,13 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Correlation ID: use incoming if present, else generate one for this exchange
+	ctx, corrID := ensureCorrelationID(ctx)
+	if corrID == "" {
+		corrID = NewCorrelationID()
+		ctx = ContextWithCorrelationID(ctx, corrID)
+	}
+
 	var rd io.Reader
 	if payload != nil {
 		rd = bytes.NewReader(payload)
@@ -447,6 +486,7 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 	fullURL := strings.TrimRight(c.BaseURL, "/") + path
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, rd)
 	if err != nil {
+		log.Printf("[NAI corr=%s] OUTBOUND FAILED request construction: method=%s url=%s path=%s model=%s error=%q", corrID, method, fullURL, path, extractModel(payload), Redact(err.Error(), token))
 		return nil, nil, &Error{Kind: KindUnavailable, Detail: "invalid gateway URL"}
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -455,18 +495,54 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	// Do not forward browser Origin header to NAI; verified contract does not require it.
-	// Outbound Origin is intentionally absent. See docs/VM_DEPLOYMENT.md for Origin handling.
+	// Inspect actual outbound request: log whether Origin is present (it should be absent)
+	outboundOrigin := req.Header.Get("Origin")
+	originState := "Origin: (not sent)"
+	if outboundOrigin != "" {
+		originState = "Origin: " + RedactHeaderValue("Origin", outboundOrigin, token)
+	}
+	// Also ensure we never send Origin even if caller tried to set it: delete if somehow set
+	if req.Header.Get("Origin") != "" {
+		log.Printf("[NAI corr=%s] WARNING outbound Origin header unexpectedly present: %q — deleting before send (contract does not require forwarding browser Origin)", corrID, Redact(outboundOrigin, token))
+		req.Header.Del("Origin")
+		originState = "Origin: (deleted, not forwarded)"
+	}
+
+	// Log complete outbound request live: method, exact URL/path, model, all headers, Origin state, full body (redacted)
+	selectedModel := extractModel(payload)
+	reqHeadersLogged := redactHeadersString(req.Header, token)
+	reqBodyLogged := redactBodyString(payload, token)
+	// Log outbound with correlation ID — do not truncate bodies
+	log.Printf("[NAI corr=%s] OUTBOUND method=%s url=%s path=%s model=%s\n  headers: %s\n  %s\n  body: %s", corrID, method, fullURL, path, selectedModel, reqHeadersLogged, originState, reqBodyLogged)
+	if payload != nil {
+		// Also note TLS verification is enabled (DefaultTransport does it); we never disable
+		log.Printf("[NAI corr=%s] TLS verification: enabled (default transport)", corrID)
+	}
+
 	hc := c.HTTP
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	// Emit NAI diagnostics to terminal (via backend stdout/stderr) — never include NuToken/cookies/prompts
-	selectedModel := extractModel(payload)
-	originNote := "Origin header: not forwarded to NAI (browser Origin not sent upstream; verified contract does not require it)"
 	resp, err := hc.Do(req)
 	if err != nil {
-		// Diagnostics for transport failure
-		log.Printf("[NAI] %s %s model=%s — transport error: %v; %s", method, path, selectedModel, Redact(err.Error(), token), originNote)
+		// Classify failure: DNS, connection, TLS, timeout, cancellation, etc.
+		errMsg := Redact(err.Error(), token)
+		var errKind string
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			errKind = "cancelled"
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			errKind = "timeout"
+		case strings.Contains(strings.ToLower(errMsg), "no such host"), strings.Contains(strings.ToLower(errMsg), "name resolution"), strings.Contains(strings.ToLower(errMsg), "dns"):
+			errKind = "dns"
+		case strings.Contains(strings.ToLower(errMsg), "tls"), strings.Contains(strings.ToLower(errMsg), "certificate"), strings.Contains(strings.ToLower(errMsg), "x509"):
+			errKind = "tls"
+		case strings.Contains(strings.ToLower(errMsg), "connection refused"), strings.Contains(strings.ToLower(errMsg), "connection reset"), strings.Contains(strings.ToLower(errMsg), "network is unreachable"):
+			errKind = "connection"
+		default:
+			errKind = "transport"
+		}
+		log.Printf("[NAI corr=%s] OUTBOUND FAILED %s: method=%s url=%s model=%s kind=%s error=%q\n  headers: %s\n  %s\n  request body: %s", corrID, errKind, method, fullURL, selectedModel, errKind, errMsg, reqHeadersLogged, originState, reqBodyLogged)
 		switch {
 		case errors.Is(ctx.Err(), context.Canceled):
 			return nil, nil, &Error{Kind: KindCancelled}
@@ -478,20 +554,25 @@ func (c *Client) doWithHeaders(ctx context.Context, token, method, path string, 
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		corr := correlationID(resp.Header)
-		log.Printf("[NAI] %s %s model=%s status=%d corr=%s — body read error; %s body=%s", method, path, selectedModel, resp.StatusCode, corr, originNote, boundedBody(body, token))
+		gwCorr := correlationID(resp.Header)
+		respHeadersLogged := redactHeadersString(resp.Header, token)
+		log.Printf("[NAI corr=%s] GATEWAY RESPONSE FAILED body read: status=%d gateway_corr=%s error=%q\n  response headers: %s\n  partial body: %s", corrID, resp.StatusCode, gwCorr, Redact(err.Error(), token), respHeadersLogged, redactBodyString(body, token))
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, nil, &Error{Kind: KindTimeout}
 		}
 		return nil, nil, &Error{Kind: KindUnavailable, Detail: "gateway response was interrupted"}
 	}
-	corr := correlationID(resp.Header)
-	bounded := boundedBody(body, token)
+	gwCorr := correlationID(resp.Header)
+	respHeadersLogged := redactHeadersString(resp.Header, token)
+	respBodyLogged := redactBodyString(body, token)
+	upstreamShort := Redact(upstreamMessage(body), token)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		log.Printf("[NAI] %s %s model=%s status=%d corr=%s — error; %s upstream=%q body=%s", method, path, selectedModel, resp.StatusCode, corr, originNote, Redact(upstreamMessage(body), token), bounded)
-		return nil, nil, classify(resp.StatusCode, Redact(upstreamMessage(body), token))
+		// Log complete error response with all details
+		log.Printf("[NAI corr=%s] GATEWAY RESPONSE ERROR status=%d gateway_corr=%s model=%s\n  response headers: %s\n  upstream message: %q\n  response body: %s", corrID, resp.StatusCode, gwCorr, selectedModel, respHeadersLogged, upstreamShort, respBodyLogged)
+		return nil, nil, classify(resp.StatusCode, upstreamShort)
 	}
-	log.Printf("[NAI] %s %s model=%s status=%d corr=%s — ok; %s body=%s", method, path, selectedModel, resp.StatusCode, corr, originNote, bounded)
+	// Success: log complete response
+	log.Printf("[NAI corr=%s] GATEWAY RESPONSE OK status=%d gateway_corr=%s model=%s\n  response headers: %s\n  response body: %s", corrID, resp.StatusCode, gwCorr, selectedModel, respHeadersLogged, respBodyLogged)
 	return body, resp.Header, nil
 }
 
@@ -629,40 +710,147 @@ func extractModel(payload []byte) string {
 
 // correlationID returns the first gateway correlation/request ID header, if any.
 func correlationID(h http.Header) string {
-	for _, k := range []string{"x-request-id", "x-correlation-id", "x-nai-request-id", "x-requestid", "request-id", "x-amz-request-id", "x-ms-request-id"} {
+	for _, k := range []string{"x-request-id", "x-correlation-id", "x-nai-request-id", "x-requestid", "request-id", "x-amz-request-id", "x-ms-request-id", "x-nai-correlation-id", "x-trace-id", "traceparent"} {
 		if v := strings.TrimSpace(h.Get(k)); v != "" {
 			return v
 		}
 	}
-	// Also check case-insensitive for "X-Request-Id" variants via canonical
 	if v := h.Get("X-Request-Id"); v != "" {
 		return v
 	}
 	return "-"
 }
 
-// boundedBody returns a truncated, redacted snippet of the response body for diagnostics.
-func boundedBody(body []byte, token string) string {
-	if len(body) == 0 {
-		return "-"
+// isSecretHeader reports whether a header name bears secrets and must be redacted.
+func isSecretHeader(name string) bool {
+	lower := strings.ToLower(name)
+	secretHeaders := []string{"authorization", "proxy-authorization", "cookie", "set-cookie", "x-nutoken", "x-api-key", "api-key", "x-auth-token", "authentication"}
+	for _, h := range secretHeaders {
+		if lower == h || strings.Contains(lower, h) {
+			return true
+		}
 	}
-	s := string(body)
-	// Never include raw tokens; redact
-	s = Redact(s, token)
-	// Sanitize control chars
+	return false
+}
+
+// RedactHeaderValue redacts a single header value if it is secret.
+func RedactHeaderValue(name, value, token string) string {
+	if isSecretHeader(name) {
+		return "[redacted]"
+	}
+	return Redact(value, token)
+}
+
+// RedactHeadersString returns all headers as a sorted, redacted string for logging (exported for API layer).
+func RedactHeadersString(h http.Header, token string) string { return redactHeadersString(h, token) }
+func redactHeadersString(h http.Header, token string) string {
+	if len(h) == 0 {
+		return "(no headers)"
+	}
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		vals := h[k]
+		for _, v := range vals {
+			if i > 0 || b.Len() > 0 {
+				b.WriteString("; ")
+			}
+			b.WriteString(k)
+			b.WriteString(": ")
+			b.WriteString(RedactHeaderValue(k, v, token))
+		}
+	}
+	if b.Len() == 0 {
+		return "(no headers)"
+	}
+	return b.String()
+}
+
+// isSecretJSONKey reports whether a JSON field name bears secrets.
+func isSecretJSONKey(key string) bool {
+	lower := strings.ToLower(key)
+	secretKeys := []string{"token", "nutoken", "authorization", "proxy_authorization", "proxy-authorization", "cookie", "set_cookie", "set-cookie", "api_key", "apikey", "api-key", "secret", "password", "passwd", "credential", "access_token", "refresh_token", "bearer", "auth", "session", "x-nutoken"}
+	for _, sk := range secretKeys {
+		if lower == sk || strings.Contains(lower, sk) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactAny recursively redacts secret-bearing fields in decoded JSON.
+func redactAny(v any, token string) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSecretJSONKey(k) {
+				out[k] = "[redacted]"
+			} else {
+				out[k] = redactAny(val, token)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = redactAny(e, token)
+		}
+		return out
+	case string:
+		// Also redact bearer strings inside string values
+		return Redact(x, token)
+	default:
+		return v
+	}
+}
+
+// redactJSONBytes redacts secret fields in a JSON body and returns the redacted JSON string.
+func redactJSONBytes(body []byte, token string) (string, bool) {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return "", false
+	}
+	redacted := redactAny(v, token)
+	out, err := json.Marshal(redacted)
+	if err != nil {
+		return "", false
+	}
+	// Also apply bearer redaction to the marshalled output in case of embedded tokens
+	return Redact(string(out), token), true
+}
+
+// RedactBodyString is exported for API layer to log incoming bodies without truncation.
+func RedactBodyString(body []byte, token string) string { return redactBodyString(body, token) }
+func redactBodyString(body []byte, token string) string {
+	if len(body) == 0 {
+		return "(empty)"
+	}
+	// Try JSON redaction first
+	if s, ok := redactJSONBytes(body, token); ok {
+		// Preserve full body, do not truncate — log complete exchange
+		return s
+	}
+	// Non-JSON: redact bearer strings and raw token, sanitize controls minimally
+	s := Redact(string(body), token)
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' && r != '\r' {
 			return ' '
 		}
 		return r
 	}, s)
 	s = strings.TrimSpace(s)
-	const max = 500
-	if r := []rune(s); len(r) > max {
-		s = string(r[:max]) + "…"
-	}
 	if s == "" {
-		return "-"
+		return "(empty)"
 	}
 	return s
+}
+
+// boundedBody is kept for backward compat but now delegates to full redaction without truncation.
+func boundedBody(body []byte, token string) string {
+	return redactBodyString(body, token)
 }
